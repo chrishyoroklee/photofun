@@ -9,7 +9,7 @@ struct LayerOperation {
     var kind: Adjustment.Kind?
     let apply: (inout Bitmap, [Double]) -> Void
 
-    var menuTitle: String { params.isEmpty ? name : name + "…" }
+    var menuTitle: String { params.isEmpty && kind != .curves ? name : name + "…" }
 }
 
 enum Operations {
@@ -34,7 +34,7 @@ enum Operations {
             return [SliderParam(name: "Level", min: 1, max: 255, value: 128)]
         case .posterize:
             return [SliderParam(name: "Levels", min: 2, max: 32, value: 4, integer: true)]
-        case .invert, .desaturate:
+        case .invert, .desaturate, .curves:
             return []
         }
     }

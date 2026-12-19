@@ -38,6 +38,20 @@ final class CanvasView: NSView {
 
     private var transform: TransformSession?
     private var transformDrag: TransformDrag?
+    private var transformDirty: IntRect?
+
+    /// True when `cachedImage` no longer matches the composite everywhere (small edits are drawn
+    /// straight from the composite instead of rebuilding the whole image).
+    private var cachedImageStale = false
+    private var moveBaseBox: IntRect?
+    private var moveLastDirty: IntRect?
+    /// A guide being dragged with the move tool: its index in the document (nil for a new one).
+    private var guideDrag: (index: Int?, guide: Guide)?
+    /// A guide being pulled out of a ruler.
+    var previewGuide: Guide? { didSet { needsDisplay = true } }
+    /// Anchors of the path being drawn with the pen tool.
+    private(set) var penAnchors = [PathAnchor]()
+    private var penDragging = false
 
     private var antsPhase: CGFloat = 0
     private var antsTimer: Timer?
@@ -46,6 +60,7 @@ final class CanvasView: NSView {
         self.model = model
         super.init(frame: .zero)
         model.beforeExternalChange = { [weak self] in self?.commitFreeTransform() }
+        registerForDraggedTypes([.fileURL])
         updateFrameSize()
     }
 
@@ -85,10 +100,12 @@ final class CanvasView: NSView {
     // MARK: Model notifications
 
     func canvasChanged(_ rect: IntRect?) {
-        cachedImage = nil
         if let r = rect {
+            cachedImageStale = true
             setNeedsDisplay(viewRect(r).insetBy(dx: -2, dy: -2))
         } else {
+            cachedImage = nil
+            cachedImageStale = false
             updateFrameSize()
             if let crop = pendingCrop, crop.intersection(model.document.bounds) != crop { pendingCrop = nil }
             needsDisplay = true
@@ -96,8 +113,15 @@ final class CanvasView: NSView {
         updateAntsTimer()
     }
 
+    /// The selection outline or the guides changed; no pixels did.
+    func overlayChanged() {
+        needsDisplay = true
+        updateAntsTimer()
+    }
+
     func toolChanged() {
         commitFreeTransform()
+        if model.tool != .pen { finishPenPath() }
         if model.tool != .crop { pendingCrop = nil }
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
@@ -150,8 +174,27 @@ final class CanvasView: NSView {
         }
 
         // The image. CGImages draw bottom-up, so flip back inside this flipped view.
-        if cachedImage == nil { cachedImage = ImageCodec.cgImage(from: model.composite) }
-        if let image = cachedImage {
+        let largeUpdate = visible.width * visible.height > docRect.width * docRect.height * 0.3
+        if cachedImage == nil || (cachedImageStale && largeUpdate) {
+            cachedImage = ImageCodec.cgImage(from: model.composite)
+            cachedImageStale = false
+        }
+        if cachedImageStale {
+            // A small update (a brush dab, a nudge): draw just that part from the composite.
+            let part = IntRect(x0: Double(visible.minX / zoom) - 2, y0: Double(visible.minY / zoom) - 2,
+                               x1: Double(visible.maxX / zoom) + 2, y1: Double(visible.maxY / zoom) + 2)
+                .intersection(model.document.bounds)
+            if let image = ImageCodec.cgImage(from: model.composite, rect: part) {
+                let target = viewRect(part)
+                ctx.saveGState()
+                ctx.clip(to: visible)
+                ctx.interpolationQuality = zoom >= 1.5 ? .none : .medium
+                ctx.translateBy(x: target.minX, y: target.maxY)
+                ctx.scaleBy(x: 1, y: -1)
+                ctx.draw(image, in: CGRect(x: 0, y: 0, width: target.width, height: target.height))
+                ctx.restoreGState()
+            }
+        } else if let image = cachedImage {
             ctx.saveGState()
             ctx.interpolationQuality = zoom >= 1.5 ? .none : .medium
             ctx.translateBy(x: 0, y: docRect.height)
@@ -160,7 +203,9 @@ final class CanvasView: NSView {
             ctx.restoreGState()
         }
 
+        drawGuides(ctx)
         drawSelectionOutline(ctx)
+        drawPenOverlay(ctx)
         drawInteractionOverlay(ctx)
         drawTransformOverlay(ctx)
     }
@@ -175,6 +220,58 @@ final class CanvasView: NSView {
         ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
         if dashed { ctx.setLineDash(phase: antsPhase, lengths: [4, 4]) }
         ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawGuides(_ ctx: CGContext) {
+        guard model.options.showGuides || previewGuide != nil || guideDrag != nil else { return }
+        var guides = model.options.showGuides ? model.document.guides : []
+        if let drag = guideDrag {
+            if let i = drag.index, guides.indices.contains(i) { guides.remove(at: i) }
+            guides.append(drag.guide)
+        }
+        if let preview = previewGuide { guides.append(preview) }
+        if guides.isEmpty { return }
+        ctx.saveGState()
+        ctx.setLineWidth(1)
+        ctx.setStrokeColor(CGColor(red: 0, green: 0.75, blue: 1, alpha: 1))
+        for g in guides {
+            let v = (CGFloat(g.position) * zoom).rounded() + 0.5
+            if g.vertical {
+                ctx.move(to: CGPoint(x: v, y: 0)); ctx.addLine(to: CGPoint(x: v, y: bounds.height))
+            } else {
+                ctx.move(to: CGPoint(x: 0, y: v)); ctx.addLine(to: CGPoint(x: bounds.width, y: v))
+            }
+        }
+        ctx.strokePath()
+        ctx.restoreGState()
+    }
+
+    private func drawPenOverlay(_ ctx: CGContext) {
+        guard !penAnchors.isEmpty else { return }
+        func view(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: CGFloat(x) * zoom, y: CGFloat(y) * zoom) }
+        let path = CGMutablePath()
+        path.move(to: view(penAnchors[0].x, penAnchors[0].y))
+        for i in 1..<max(1, penAnchors.count) {
+            let a = penAnchors[i - 1], b = penAnchors[i]
+            path.addCurve(to: view(b.x, b.y), control1: view(a.outX, a.outY), control2: view(b.inX, b.inY))
+        }
+        strokeOverlayPath(ctx, path, dashed: false)
+        ctx.saveGState()
+        ctx.setLineWidth(1)
+        if let last = penAnchors.last, last.outX != last.x || last.outY != last.y {
+            ctx.setStrokeColor(CGColor(gray: 0.3, alpha: 1))
+            ctx.move(to: view(last.inX, last.inY)); ctx.addLine(to: view(last.outX, last.outY))
+            ctx.strokePath()
+        }
+        for (i, a) in penAnchors.enumerated() {
+            let c = view(a.x, a.y)
+            let square = CGRect(x: c.x - 3, y: c.y - 3, width: 6, height: 6)
+            ctx.setFillColor(i == 0 ? CGColor(red: 0, green: 0.6, blue: 1, alpha: 1) : CGColor(gray: 1, alpha: 1))
+            ctx.fill(square)
+            ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+            ctx.stroke(square)
+        }
         ctx.restoreGState()
     }
 
@@ -233,7 +330,7 @@ final class CanvasView: NSView {
             let r = CGRect(x: p.x * zoom - d / 2, y: p.y * zoom - d / 2, width: d, height: d)
             strokeOverlayPath(ctx, CGPath(ellipseIn: r, transform: nil), dashed: false)
         }
-        if model.tool == .clone, let s = cloneSource {
+        if model.tool == .clone || model.tool == .heal, let s = cloneSource {
             let c = CGPoint(x: s.x * zoom, y: s.y * zoom)
             let path = CGMutablePath()
             path.move(to: CGPoint(x: c.x - 6, y: c.y)); path.addLine(to: CGPoint(x: c.x + 6, y: c.y))
@@ -348,11 +445,11 @@ final class CanvasView: NSView {
         if transform != nil { transformDown(at: p); return }
         let doc = model.document
         switch model.tool {
-        case .brush, .pencil, .eraser, .clone:
-            if model.tool == .clone && modifiers.contains(.option) {
+        case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn:
+            if (model.tool == .clone || model.tool == .heal) && modifiers.contains(.option) {
                 cloneSource = p
                 cloneOffset = nil
-                controller?.showStatusMessage("Clone source set.")
+                controller?.showStatusMessage(model.tool == .clone ? "Clone source set." : "Healing source set.")
                 needsDisplay = true
                 return
             }
@@ -379,6 +476,24 @@ final class CanvasView: NSView {
                     cloneOffset = (Int((source.x - p.x).rounded()), Int((source.y - p.y).rounded()))
                 }
                 kind = .clone(dx: cloneOffset!.dx, dy: cloneOffset!.dy)
+            case .heal:
+                // With a source the stroke previews as a clone and is blended in when it ends;
+                // without one the source is chosen automatically at the end (spot healing).
+                if let source = cloneSource {
+                    if cloneOffset == nil {
+                        cloneOffset = (Int((source.x - p.x).rounded()), Int((source.y - p.y).rounded()))
+                    }
+                    kind = .clone(dx: cloneOffset!.dx, dy: cloneOffset!.dy)
+                } else {
+                    kind = .clone(dx: 0, dy: 0)
+                }
+                settings.opacity = 1
+            case .dodge:
+                kind = .dodge(exposure: o.exposure)
+                settings.opacity = 1
+            case .burn:
+                kind = .burn(exposure: o.exposure)
+                settings.opacity = 1
             default:
                 kind = .paint(model.paintColor(model.foreground))
             }
@@ -388,7 +503,7 @@ final class CanvasView: NSView {
             applyStroke(dirty)
 
         case .marqueeRect, .marqueeEllipse, .gradient, .shapeRect, .shapeEllipse, .shapeLine, .crop:
-            if model.tool != .marqueeRect && model.tool != .marqueeEllipse && model.tool != .crop {
+            if model.tool != .marqueeRect && model.tool != .marqueeEllipse && model.tool != .crop && !makesShapeLayer {
                 guard requirePaintableLayer() else { return }
             }
             if model.tool == .crop { pendingCrop = nil }
@@ -420,19 +535,46 @@ final class CanvasView: NSView {
             pickColor(at: p, background: modifiers.contains(.option))
 
         case .move:
-            guard requirePaintableLayer() else { return }
+            // A guide under the pointer is picked up instead of the layer.
+            if model.options.showGuides {
+                let reach = 4 / zoom
+                if let i = doc.guides.firstIndex(where: { abs(CGFloat($0.position) - ($0.vertical ? p.x : p.y)) <= reach }) {
+                    guideDrag = (i, doc.guides[i])
+                    return
+                }
+            }
+            if let reason = model.moveBlockedReason {
+                NSSound.beep()
+                controller?.showStatusMessage(reason)
+                return
+            }
             dragStart = p
             moveOrigin = doc
             moveDidChange = false
-            if let sel = doc.effectiveSelection {
-                moveFloating = doc.activeLayer.bitmap.masked(by: sel)
+            moveLastDirty = nil
+            if let sel = doc.effectiveSelection, !doc.activeLayer.isGroup, model.canPaintOnActiveLayer {
+                let floating = doc.activeLayer.bitmap.masked(by: sel)
+                moveFloating = floating
                 var hole = doc.activeLayer.bitmap
                 hole.clear(mask: sel)
                 moveHole = hole
+                moveBaseBox = sel.bounds()
             } else {
                 moveFloating = nil
                 moveHole = nil
+                moveBaseBox = doc.contentBounds(at: doc.activeIndex)
             }
+
+        case .pen:
+            // Clicking the first anchor again closes the path.
+            if penAnchors.count >= 2, let first = penAnchors.first,
+               hypot(CGFloat(first.x) - p.x, CGFloat(first.y) - p.y) <= 6 / zoom {
+                finishPenPath()
+                return
+            }
+            penAnchors.append(PathAnchor(x: Double(p.x), y: Double(p.y)))
+            penDragging = true
+            needsDisplay = true
 
         case .text, .zoom, .hand:
             break
@@ -442,14 +584,24 @@ final class CanvasView: NSView {
     func toolDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
         if transform != nil { transformDragged(to: p, modifiers: modifiers); return }
         switch model.tool {
-        case .brush, .pencil, .eraser, .clone:
+        case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn:
             guard stroke != nil else { return }
             let dirty = stroke!.move(toX: Double(p.x), y: Double(p.y))
             applyStroke(dirty)
 
         case .marqueeRect, .marqueeEllipse, .gradient, .shapeRect, .shapeEllipse, .shapeLine, .crop:
             guard dragStart != nil else { return }
-            dragCurrent = constrained(p, modifiers: modifiers)
+            var point = constrained(p, modifiers: modifiers)
+            if model.tool != .gradient && model.tool != .shapeLine && !modifiers.contains(.shift) { point = snappedPoint(point) }
+            dragCurrent = point
+            needsDisplay = true
+
+        case .pen:
+            guard penDragging, var anchor = penAnchors.last else { return }
+            // Dragging pulls out a pair of mirrored handles, making the corner a curve.
+            anchor.outX = Double(p.x); anchor.outY = Double(p.y)
+            anchor.inX = 2 * anchor.x - Double(p.x); anchor.inY = 2 * anchor.y - Double(p.y)
+            penAnchors[penAnchors.count - 1] = anchor
             needsDisplay = true
 
         case .lasso:
@@ -461,19 +613,46 @@ final class CanvasView: NSView {
             pickColor(at: p, background: modifiers.contains(.option))
 
         case .move:
+            if var drag = guideDrag {
+                drag.guide.position = Int((drag.guide.vertical ? p.x : p.y).rounded())
+                guideDrag = drag
+                needsDisplay = true
+                return
+            }
             guard let start = dragStart, let origin = moveOrigin else { return }
-            let dx = Int((p.x - start.x).rounded()), dy = Int((p.y - start.y).rounded())
+            var dx = Int((p.x - start.x).rounded()), dy = Int((p.y - start.y).rounded())
+            if modifiers.contains(.shift) {
+                if abs(dx) >= abs(dy) { dy = 0 } else { dx = 0 }
+            } else if let box = moveBaseBox, model.options.snap {
+                // Edges and centre of the moved content snap to guides, canvas edges and the canvas centre.
+                let targets = snapTargets(includeCenter: true)
+                let xs = [CGFloat(box.x + dx), CGFloat(box.x + dx) + CGFloat(box.width) / 2, CGFloat(box.maxX + dx)]
+                let ys = [CGFloat(box.y + dy), CGFloat(box.y + dy) + CGFloat(box.height) / 2, CGFloat(box.maxY + dy)]
+                dx += Int(snapOffset(xs, to: targets.xs).rounded())
+                dy += Int(snapOffset(ys, to: targets.ys).rounded())
+            }
             var doc = origin
             if let floating = moveFloating, var hole = moveHole {
                 hole.draw(floating.translated(dx: dx, dy: dy), atX: 0, y: 0)
                 doc.layers[doc.activeIndex].bitmap = hole
                 doc.selection = origin.selection?.translated(dx: dx, dy: dy)
             } else {
-                // Whole-layer moves keep pixels that leave the canvas, plus the mask and text position.
-                doc.layers[doc.activeIndex] = origin.activeLayer.repositioned(dx: dx, dy: dy)
+                // Whole-layer moves keep pixels that leave the canvas, plus masks and text positions;
+                // a group moves everything inside it.
+                doc.moveLayerContent(at: doc.activeIndex, dx: dx, dy: dy)
             }
             moveDidChange = dx != 0 || dy != 0
-            model.setDocumentLive(doc)
+            // Only the area the content left and the area it arrived in need redrawing.
+            if let box = moveBaseBox {
+                let now = IntRect(x: box.x + dx, y: box.y + dy, width: box.width, height: box.height)
+                    .insetBy(-(model.maxStyleMargin + 2))
+                let dirty = now.union(moveLastDirty ?? box.insetBy(-(model.maxStyleMargin + 2)))
+                moveLastDirty = now
+                model.setDocumentLive(doc, dirty: dirty)
+                if moveFloating != nil { needsDisplay = true }
+            } else {
+                model.setDocumentLive(doc)
+            }
 
         default:
             break
@@ -491,7 +670,19 @@ final class CanvasView: NSView {
             needsDisplay = true
         }
         switch model.tool {
-        case .brush, .pencil, .eraser, .clone:
+        case .heal:
+            guard let session = stroke else { return }
+            stroke = nil
+            var region = session.coverage
+            if let selection = doc.effectiveSelection { region = region.combined(with: selection, mode: .intersect) }
+            guard let box = region.bounds() else { return }
+            let base = session.base
+            let offset: (dx: Int, dy: Int)? = cloneSource != nil ? cloneOffset : base.healSourceOffset(for: region)
+            let healed = base.healed(region: region, offset: offset)
+            model.mutateActiveLayerLive(rect: box.insetBy(-2).intersection(doc.bounds)) { $0 = healed }
+            model.commit(model.tool.title)
+
+        case .brush, .pencil, .eraser, .clone, .dodge, .burn:
             guard stroke != nil else { return }
             stroke = nil
             model.commit(model.tool.title)
@@ -502,7 +693,7 @@ final class CanvasView: NSView {
             if rect.width < 1 || rect.height < 1 {
                 // A plain click clears the selection.
                 if dragMode == .replace && doc.selection != nil {
-                    model.perform("Deselect") { $0.selection = nil }
+                    model.performOverlay("Deselect") { $0.selection = nil }
                 }
                 return
             }
@@ -528,6 +719,17 @@ final class CanvasView: NSView {
 
         case .shapeRect, .shapeEllipse, .shapeLine:
             guard let a = dragStart, let b = dragCurrent, hypot(a.x - b.x, a.y - b.y) >= 1 else { return }
+            if makesShapeLayer {
+                var fill = model.foreground
+                fill.a = UInt8((model.options.opacity * 255).rounded())
+                let x0 = Double(min(a.x, b.x)).rounded(), y0 = Double(min(a.y, b.y)).rounded()
+                let x1 = Double(max(a.x, b.x)).rounded(), y1 = Double(max(a.y, b.y)).rounded()
+                guard x1 > x0, y1 > y0 else { return }
+                let shape = model.tool == .shapeRect ? ShapeContent.rectangle(x0: x0, y0: y0, x1: x1, y1: y1, fill: fill)
+                    : ShapeContent.ellipse(x0: x0, y0: y0, x1: x1, y1: y1, fill: fill)
+                model.perform(model.tool.title) { $0.addShapeLayer(shape) }
+                return
+            }
             let kind: ShapeKind = model.tool == .shapeRect ? .rectangle : (model.tool == .shapeEllipse ? .ellipse : .line)
             let mask = Mask.shape(kind, width: w, height: h, x0: Double(a.x), y0: Double(a.y), x1: Double(b.x), y1: Double(b.y),
                                   filled: model.options.shapeFilled, strokeWidth: model.options.strokeWidth)
@@ -542,11 +744,30 @@ final class CanvasView: NSView {
             if pendingCrop != nil { controller?.showStatusMessage("Press Return to crop, Esc to cancel.") }
 
         case .move:
+            if let drag = guideDrag {
+                guideDrag = nil
+                let position = drag.guide.position
+                let limit = drag.guide.vertical ? doc.width : doc.height
+                let keep = position >= 0 && position <= limit
+                if let i = drag.index, doc.guides.indices.contains(i) {
+                    if !keep {
+                        model.performOverlay("Remove Guide") { $0.guides.remove(at: i) }
+                    } else if doc.guides[i].position != position {
+                        model.performOverlay("Move Guide") { $0.guides[i].position = position }
+                    }
+                }
+                return
+            }
             if moveDidChange { model.commit("Move") }
             moveOrigin = nil
             moveFloating = nil
             moveHole = nil
+            moveBaseBox = nil
+            moveLastDirty = nil
             moveDidChange = false
+
+        case .pen:
+            penDragging = false
 
         case .text:
             controller?.textToolClicked(at: p)
@@ -557,6 +778,94 @@ final class CanvasView: NSView {
         case .wand, .bucket, .eyedropper, .hand:
             break
         }
+    }
+
+    /// Rectangle and ellipse tools make a vector layer when asked to (and not while painting a mask).
+    private var makesShapeLayer: Bool {
+        (model.tool == .shapeRect || model.tool == .shapeEllipse) && model.options.shapeAsLayer
+            && model.options.shapeFilled && !model.isEditingMask
+    }
+
+    // MARK: Snapping
+
+    /// Positions things snap to: guides and the canvas edges (and optionally its centre).
+    private func snapTargets(includeCenter: Bool) -> (xs: [CGFloat], ys: [CGFloat]) {
+        let doc = model.document
+        var xs: [CGFloat] = [0, CGFloat(doc.width)], ys: [CGFloat] = [0, CGFloat(doc.height)]
+        if includeCenter {
+            xs.append(CGFloat(doc.width) / 2)
+            ys.append(CGFloat(doc.height) / 2)
+        }
+        if model.options.showGuides {
+            for g in doc.guides {
+                if g.vertical { xs.append(CGFloat(g.position)) } else { ys.append(CGFloat(g.position)) }
+            }
+        }
+        return (xs, ys)
+    }
+
+    /// The smallest shift that puts one of `values` exactly on a target, if one is close enough.
+    private func snapOffset(_ values: [CGFloat], to targets: [CGFloat]) -> CGFloat {
+        let reach = 6 / zoom
+        var best: CGFloat = 0, bestDistance = CGFloat.infinity
+        for v in values {
+            for t in targets where abs(t - v) <= reach && abs(t - v) < bestDistance {
+                bestDistance = abs(t - v)
+                best = t - v
+            }
+        }
+        return best
+    }
+
+    private func snappedPoint(_ p: CGPoint) -> CGPoint {
+        guard model.options.snap else { return p }
+        let targets = snapTargets(includeCenter: false)
+        return CGPoint(x: p.x + snapOffset([p.x], to: targets.xs), y: p.y + snapOffset([p.y], to: targets.ys))
+    }
+
+    // MARK: Pen
+
+    /// Turns the path drawn so far into a vector shape layer filled with the foreground colour.
+    func finishPenPath() {
+        let anchors = penAnchors
+        penAnchors = []
+        penDragging = false
+        needsDisplay = true
+        let curved = anchors.contains { $0.outX != $0.x || $0.outY != $0.y }
+        guard anchors.count >= 3 || (anchors.count == 2 && curved) else { return }
+        let shape = ShapeContent(anchors: anchors, closed: true, fill: model.foreground)
+        model.perform("Pen Shape") { $0.addShapeLayer(shape) }
+    }
+
+    /// The pen path as a selection instead of a layer.
+    func penPathToSelection() {
+        let anchors = penAnchors
+        guard anchors.count >= 2 else { NSSound.beep(); return }
+        penAnchors = []
+        penDragging = false
+        let doc = model.document
+        let mask = ShapeContent(anchors: anchors, closed: true, fill: .black).coverage(width: doc.width, height: doc.height)
+        applySelection(mask, mode: .replace, name: "Path to Selection")
+        needsDisplay = true
+    }
+
+    // MARK: Dropped files
+
+    private func droppedFiles(_ sender: NSDraggingInfo) -> [URL] {
+        let objects = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        return (objects as? [URL]) ?? []
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        droppedFiles(sender).isEmpty ? [] : .copy
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        let urls = droppedFiles(sender)
+        guard !urls.isEmpty else { return false }
+        let p = convert(sender.draggingLocation, from: nil)
+        controller?.placeFiles(urls, at: CGPoint(x: p.x / zoom, y: p.y / zoom))
+        return true
     }
 
     /// Shift constrains shapes to squares/circles and lines to 45° steps.
@@ -592,7 +901,7 @@ final class CanvasView: NSView {
             let existing = doc.selection ?? Mask(width: doc.width, height: doc.height)
             result = existing.combined(with: result, mode: mode)
         }
-        model.perform(name) { $0.selection = result.isEmpty ? nil : result }
+        model.performOverlay(name) { $0.selection = result.isEmpty ? nil : result }
     }
 
     private func pickColor(at p: CGPoint, background: Bool) {
@@ -614,6 +923,9 @@ final class CanvasView: NSView {
 
     func cancelInteraction() {
         cancelFreeTransform()
+        penAnchors = []
+        penDragging = false
+        guideDrag = nil
         pendingCrop = nil
         dragStart = nil
         dragCurrent = nil
@@ -628,11 +940,17 @@ final class CanvasView: NSView {
         switch event.keyCode {
         case 36, 76:  // return, enter
             if transform != nil { commitFreeTransform(); return }
+            if !penAnchors.isEmpty { finishPenPath(); return }
             if pendingCrop != nil { commitPendingCrop(); return }
         case 53:  // escape
             cancelInteraction()
             return
         case 51, 117:  // delete, forward delete
+            if flags.isEmpty && !penAnchors.isEmpty {
+                penAnchors.removeLast()
+                needsDisplay = true
+                return
+            }
             if flags.isEmpty { controller?.clearSelection(nil); return }
         default:
             break
@@ -714,26 +1032,33 @@ final class CanvasView: NSView {
         guard transform == nil else { return true }
         let doc = model.document
         let layer = doc.activeLayer
-        guard !layer.isAdjustment, model.canPaintOnActiveLayer else {
+        if let reason = model.moveBlockedReason {
             NSSound.beep()
-            controller?.showStatusMessage(model.paintBlockedReason ?? "This layer has no pixels to transform.")
+            controller?.showStatusMessage(reason)
             return false
         }
         var floating = layer.bitmap
         var hole: Bitmap?
-        if let selection = doc.effectiveSelection {
+        if let selection = doc.effectiveSelection, !layer.isGroup {
+            guard model.canPaintOnActiveLayer else {
+                NSSound.beep()
+                controller?.showStatusMessage(model.paintBlockedReason ?? "")
+                return false
+            }
             floating = layer.bitmap.masked(by: selection)
             var rest = layer.bitmap
             rest.clear(mask: selection)
             hole = rest
         }
-        guard let box = floating.contentBounds() else {
+        // The whole layer (or group) is transformed unless only a selection is.
+        guard let box = hole != nil ? floating.contentBounds() : doc.contentBounds(at: doc.activeIndex) else {
             NSSound.beep()
             controller?.showStatusMessage("There is nothing to transform.")
             return false
         }
         pendingCrop = nil
-        transform = TransformSession(origin: doc, floating: floating, hole: hole, mask: hole == nil ? layer.mask : nil, box: box.cgRect)
+        transformDirty = nil
+        transform = TransformSession(origin: doc, floating: floating, hole: hole, mask: nil, box: box.cgRect)
         controller?.showStatusMessage("Drag handles to scale, outside to rotate, inside to move. Return applies, Esc cancels.")
         needsDisplay = true
         return true
@@ -794,21 +1119,30 @@ final class CanvasView: NSView {
         guard let t = transform else { return }
         var doc = t.origin
         let index = doc.activeIndex
-        func apply(_ bitmap: Bitmap) -> Bitmap {
-            bitmap.transformed(scaleX: Double(t.scaleX), scaleY: Double(t.scaleY), degrees: Double(t.degrees),
-                               pivotX: Double(t.box.midX), pivotY: Double(t.box.midY),
-                               offsetX: Double(t.offset.x), offsetY: Double(t.offset.y))
-        }
-        let moved = apply(t.floating)
         if var rest = t.hole {
+            let moved = t.floating.transformed(scaleX: Double(t.scaleX), scaleY: Double(t.scaleY), degrees: Double(t.degrees),
+                                               pivotX: Double(t.box.midX), pivotY: Double(t.box.midY),
+                                               offsetX: Double(t.offset.x), offsetY: Double(t.offset.y))
             rest.draw(moved, atX: 0, y: 0)
             doc.layers[index].bitmap = rest
             doc.selection = nil
         } else {
-            doc.layers[index].bitmap = moved
-            if let mask = t.mask { doc.layers[index].mask = mask.mapped(apply) }
+            // Shape and placed layers are redrawn from their source, so they stay sharp.
+            let affine = Affine.scaleRotate(scaleX: Double(t.scaleX), scaleY: Double(t.scaleY), degrees: Double(t.degrees),
+                                            pivotX: Double(t.box.midX), pivotY: Double(t.box.midY),
+                                            offsetX: Double(t.offset.x), offsetY: Double(t.offset.y))
+            for i in doc.blockRange(at: index) { doc.transformLayer(at: i, by: affine) }
         }
-        model.setDocumentLive(doc)
+        // Redraw only where the content was and where it is now.
+        let corners = [t.handle(-1, -1), t.handle(1, -1), t.handle(1, 1), t.handle(-1, 1)]
+        let xs = corners.map { Double($0.x) }, ys = corners.map { Double($0.y) }
+        let margin = model.maxStyleMargin + 3
+        let now = IntRect(x0: xs.min()!, y0: ys.min()!, x1: xs.max()!, y1: ys.max()!).insetBy(-margin)
+        let before = transformDirty ?? IntRect(x0: Double(t.box.minX), y0: Double(t.box.minY),
+                                               x1: Double(t.box.maxX), y1: Double(t.box.maxY)).insetBy(-margin)
+        transformDirty = now
+        model.setDocumentLive(doc, dirty: now.union(before))
+        needsDisplay = true
     }
 
     func commitFreeTransform() {

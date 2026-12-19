@@ -40,8 +40,16 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
-    /// Table rows run top layer first; the document stores layers bottom first.
-    private func layerIndex(forRow row: Int) -> Int { model.document.layers.count - 1 - row }
+    weak var controller: EditorWindowController?
+    /// Layer indices shown as rows, top layer first; layers inside collapsed groups are left out.
+    private(set) var rows = [Int]()
+
+    private func layerIndex(forRow row: Int) -> Int { rows.indices.contains(row) ? rows[row] : -1 }
+
+    private func rebuildRows() {
+        let doc = model.document
+        rows = doc.layers.indices.reversed().filter { !doc.isHiddenByCollapsedGroup($0) }
+    }
 
     private func build() {
         let header = makeLabel("LAYERS", size: 10, color: .secondaryLabelColor)
@@ -93,6 +101,7 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         let buttons = NSStackView(views: [
             button("+", "New Layer", #selector(EditorWindowController.newLayer(_:))),
+            button("Grp", "Group Layer (wraps the selected layer in a group)", #selector(EditorWindowController.groupLayers(_:))),
             button("Dup", "Duplicate Layer", #selector(EditorWindowController.duplicateLayer(_:))),
             button("↑", "Move Layer Up", #selector(EditorWindowController.moveLayerUp(_:))),
             button("↓", "Move Layer Down", #selector(EditorWindowController.moveLayerDown(_:))),
@@ -133,11 +142,16 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func reload() {
         isReloading = true
+        rebuildRows()
         table.reloadData()
         let doc = model.document
-        let row = doc.layers.count - 1 - doc.activeIndex
-        table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-        table.scrollRowToVisible(row)
+        // If the active layer sits inside a collapsed group, highlight the group that hides it.
+        var shown = doc.activeIndex
+        while !rows.contains(shown), let parent = doc.layers[shown].parentID, let g = doc.index(ofLayerID: parent) { shown = g }
+        if let row = rows.firstIndex(of: shown) {
+            table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            table.scrollRowToVisible(row)
+        }
         let layer = doc.activeLayer
         blendPopUp.selectItem(at: BlendMode.allCases.firstIndex(of: layer.blendMode) ?? 0)
         opacitySlider.doubleValue = layer.opacity * 100
@@ -146,7 +160,7 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         isReloading = false
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { model.document.layers.count }
+    func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     /// A clickable thumbnail; the highlighted one is what the tools paint on.
     private func thumbnailButton(image: NSImage?, highlighted: Bool, tip: String, onClick: @escaping () -> Void) -> NSButton {
@@ -182,16 +196,28 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         eye.toolTip = "Show or hide this layer"
 
         let layerImage: NSImage?
-        if layer.isAdjustment {
+        if layer.isGroup {
+            layerImage = NSImage(systemSymbolName: "folder", accessibilityDescription: "Group")
+        } else if layer.isAdjustment {
             layerImage = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Adjustment layer")
         } else {
             layerImage = ImageCodec.thumbnail(of: layer.bitmap, maxSide: 64)
         }
         let thumb = thumbnailButton(image: layerImage, highlighted: isActive && !editingMask,
-                                    tip: layer.isAdjustment ? "Adjustment layer" : "Paint on the layer") { [weak self] in
+                                    tip: layer.isGroup ? "Group" : (layer.isAdjustment ? "Adjustment layer" : "Paint on the layer")) { [weak self] in
             self?.model.selectLayer(index, editMask: false)
         }
-        var views: [NSView] = [eye, thumb]
+        var views: [NSView] = [eye]
+        if layer.isGroup {
+            let disclosure = ClosureButton(title: layer.collapsed ? "▸" : "▾") { [weak self] in
+                self?.controller?.toggleGroupCollapsed(at: index)
+            }
+            disclosure.isBordered = false
+            disclosure.toolTip = layer.collapsed ? "Show the group's layers" : "Hide the group's layers"
+            disclosure.widthAnchor.constraint(equalToConstant: 14).isActive = true
+            views.append(disclosure)
+        }
+        views.append(thumb)
         if let mask = layer.mask {
             let maskThumb = thumbnailButton(image: ImageCodec.thumbnail(of: mask.bitmap, maxSide: 64), highlighted: editingMask,
                                             tip: "Paint on the layer mask (black hides, white shows)") { [weak self] in
@@ -212,6 +238,8 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
         var badges = [String]()
         if layer.text != nil { badges.append("T") }
+        if layer.shape != nil { badges.append("vec") }
+        if layer.smart != nil { badges.append("img") }
         if !layer.style.isEmpty { badges.append("fx") }
         if layer.locked { badges.append("🔒") }
         let badge = makeLabel(badges.joined(separator: " "), size: 10, color: .secondaryLabelColor)
@@ -226,7 +254,7 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         rowStack.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(rowStack)
         NSLayoutConstraint.activate([
-            rowStack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+            rowStack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4 + CGFloat(model.document.depth(of: index)) * 14),
             rowStack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
             rowStack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
@@ -235,7 +263,8 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func tableViewSelectionDidChange(_ notification: Notification) {
         guard !isReloading, table.selectedRow >= 0 else { return }
-        model.setActiveLayer(layerIndex(forRow: table.selectedRow))
+        let index = layerIndex(forRow: table.selectedRow)
+        if index >= 0 { model.setActiveLayer(index) }
     }
 }
 

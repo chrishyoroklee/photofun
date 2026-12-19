@@ -43,6 +43,7 @@ enum SelfTest {
         controller.window?.layoutIfNeeded()
         let model = controller.model
         model.history.limit = 1000  // keep the very first state reachable for the final check
+        model.options.shapeAsLayer = false  // this run checks pixel shapes; vector layers are covered later
         let canvas = controller.canvas
         let red = RGBA(r: 255, g: 0, b: 0), blue = RGBA(r: 0, g: 0, b: 255)
 
@@ -272,6 +273,7 @@ enum SelfTest {
         check(appDelegate.controllers.isEmpty, "closing the window releases the document")
 
         failures += Int(runLayerFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
+        failures += Int(runProFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
 
         print(failures == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED (\(failures) failures)")
         return failures == 0 ? 0 : 1
@@ -292,6 +294,7 @@ enum SelfTest {
         let controller = appDelegate.show(Document(width: 640, height: 420), title: "Features", url: nil)
         let model = controller.model, canvas = controller.canvas
         model.history.limit = 1000
+        model.options.shapeAsLayer = false
         controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1100, height: 740), display: true)
         controller.window?.layoutIfNeeded()
         controller.zoomActual(nil)
@@ -495,6 +498,498 @@ enum SelfTest {
         check(dialog.style == model.document.layers[1].style, "style editor round-trips the layer's style")
         screenshot(host.contentView, name: "shot3", directory: screenshotDirectory)
         host.close()
+
+        controller.window?.close()
+        return failures
+    }
+
+    /// A tiny linear DNG (16-bit RGB), to exercise the RAW development path without a camera file.
+    static func syntheticDNG(width: Int, height: Int) -> Data {
+        var data = Data()
+        func u16(_ v: Int) -> [UInt8] { [UInt8(v & 255), UInt8((v >> 8) & 255)] }
+        func u32(_ v: Int) -> [UInt8] { [UInt8(v & 255), UInt8((v >> 8) & 255), UInt8((v >> 16) & 255), UInt8((v >> 24) & 255)] }
+        var pixels = [UInt8]()
+        for y in 0..<height {
+            for x in 0..<width {
+                let level = 6000 + (x * 40000) / max(1, width - 1)
+                pixels += u16(level) + u16(y < height / 2 ? level : level / 2) + u16(level / 2)
+            }
+        }
+        // Entries: (tag, type, count, inline value bytes or external payload).
+        var entries = [(tag: Int, type: Int, count: Int, payload: [UInt8])]()
+        func short(_ tag: Int, _ values: [Int]) { entries.append((tag, 3, values.count, values.flatMap(u16))) }
+        func long(_ tag: Int, _ values: [Int]) { entries.append((tag, 4, values.count, values.flatMap(u32))) }
+        func ascii(_ tag: Int, _ text: String) { let b = Array(text.utf8) + [0]; entries.append((tag, 2, b.count, b)) }
+        func bytes(_ tag: Int, _ values: [UInt8]) { entries.append((tag, 1, values.count, values)) }
+        func rational(_ tag: Int, signed: Bool, _ values: [(Int, Int)]) {
+            entries.append((tag, signed ? 10 : 5, values.count, values.flatMap { u32($0.0 & 0xFFFF_FFFF) + u32($0.1) }))
+        }
+        long(254, [0]); long(256, [width]); long(257, [height]); short(258, [16, 16, 16]); short(259, [1])
+        short(262, [34892]); ascii(271, "PhotoFun"); ascii(272, "SelfTest")
+        long(273, [0])  // strip offset, patched below
+        short(274, [1]); short(277, [3]); long(278, [height]); long(279, [pixels.count]); short(284, [1])
+        bytes(50706, [1, 4, 0, 0]); bytes(50707, [1, 1, 0, 0]); ascii(50708, "PhotoFun SelfTest")
+        short(50717, [65535])
+        rational(50721, signed: true, [(32406, 10000), (-15372, 10000), (-4986, 10000), (-9689, 10000), (18758, 10000),
+                                       (415, 10000), (557, 10000), (-2040, 10000), (10570, 10000)])
+        rational(50728, signed: false, [(1, 1), (1, 1), (1, 1)])
+        short(50778, [21])
+
+        let ifdOffset = 8
+        var extraOffset = ifdOffset + 2 + entries.count * 12 + 4
+        var extra = [UInt8]()
+        var ifd = u16(entries.count)
+        var stripSlot = 0
+        for e in entries {
+            ifd += u16(e.tag) + u16(e.type) + u32(e.count)
+            if e.tag == 273 { stripSlot = ifdOffset + ifd.count }
+            if e.payload.count <= 4 {
+                ifd += e.payload + [UInt8](repeating: 0, count: 4 - e.payload.count)
+            } else {
+                ifd += u32(extraOffset + extra.count)
+                extra += e.payload
+                if extra.count % 2 == 1 { extra.append(0) }
+            }
+        }
+        ifd += u32(0)
+        extraOffset += extra.count
+        data.append(contentsOf: [0x49, 0x49, 42, 0] + u32(ifdOffset))
+        data.append(contentsOf: ifd)
+        data.append(contentsOf: extra)
+        let stripOffset = data.count
+        data.append(contentsOf: pixels)
+        data.replaceSubrange(stripSlot..<stripSlot + 4, with: u32(stripOffset))
+        return data
+    }
+
+    /// Curves, retouching, vector layers, groups, placed images, guides, alignment, rich text and
+    /// the print/vector export formats, on a third document.
+    static func runProFeatures(appDelegate: AppDelegate, screenshotDirectory: URL?) -> Int32 {
+        var failures: Int32 = 0
+        func check(_ condition: Bool, _ what: String) {
+            if condition {
+                print("ok    \(what)")
+            } else {
+                failures += 1
+                print("FAIL  \(what)")
+            }
+        }
+        let red = RGBA(r: 255, g: 0, b: 0), grey = RGBA(r: 128, g: 128, b: 128)
+        let controller = appDelegate.show(Document(width: 640, height: 420), title: "Pro", url: nil)
+        let model = controller.model, canvas = controller.canvas
+        model.history.limit = 1000
+        controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 780), display: true)
+        controller.window?.layoutIfNeeded()
+        controller.zoomActual(nil)
+
+        func drag(_ tool: Tool, from a: CGPoint, to b: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+            controller.selectTool(tool)
+            canvas.toolDown(at: a, modifiers: modifiers)
+            for i in 1...8 {
+                let t = CGFloat(i) / 8
+                canvas.toolDragged(to: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), modifiers: modifiers)
+            }
+            canvas.toolUp(at: b, modifiers: modifiers)
+        }
+        func click(_ tool: Tool, at p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+            controller.selectTool(tool)
+            canvas.toolDown(at: p, modifiers: modifiers)
+            canvas.toolUp(at: p, modifiers: modifiers)
+        }
+        func pixel(_ x: Int, _ y: Int) -> RGBA { model.composite[x, y] }
+        func difference(_ a: Bitmap, _ b: Bitmap) -> Int {
+            guard a.data.count == b.data.count else { return 255 }
+            var worst = 0
+            for i in 0..<a.data.count { worst = max(worst, abs(Int(a.data[i]) - Int(b.data[i]))) }
+            return worst
+        }
+        func nearGrey(_ p: RGBA, _ tolerance: Int = 14) -> Bool {
+            abs(Int(p.r) - 128) <= tolerance && abs(Int(p.g) - 128) <= tolerance && abs(Int(p.b) - 128) <= tolerance
+        }
+        func lastStep() -> String { model.history.entries.last?.name ?? "" }
+
+        // Curves: destructive, as an adjustment layer, and the editor's point handling.
+        model.foreground = .black
+        model.background = .white
+        drag(.gradient, from: CGPoint(x: 0, y: 200), to: CGPoint(x: 640, y: 200), modifiers: .shift)
+        let midtone = Int(pixel(320, 200).r)
+        let lift = [[CurvePoint(x: 0, y: 0), CurvePoint(x: 128, y: 200), CurvePoint(x: 255, y: 255)]]
+        controller.applyCurves(lift)
+        check(Int(pixel(320, 200).r) > midtone + 40 && pixel(2, 200).r < 12 && pixel(637, 200).r > 243,
+              "curves lift the midtones and keep black and white (\(midtone) → \(pixel(320, 200).r))")
+        check(lastStep() == "Curves", "curves is one undo step")
+        controller.performUndo(nil)
+        check(Int(pixel(320, 200).r) == midtone, "undo restores the tones")
+        controller.addAdjustmentLayer(.curves, values: Adjustment.curves(channels: lift).values, interactive: false)
+        check(model.document.activeLayer.adjustment?.kind == .curves && Int(pixel(320, 200).r) > midtone + 40,
+              "curves adjustment layer applies non-destructively")
+        check(model.document.activeLayer.adjustment?.curveChannels.first?.count == 3
+              && Int(model.document.layers[0].bitmap[320, 200].r) == midtone, "curve points are kept for re-editing")
+        let editor = CurveEditorView(channels: [])
+        editor.setPoint(CurvePoint(x: 128, y: 200))
+        editor.channel = 1
+        editor.setPoint(CurvePoint(x: 64, y: 40))
+        editor.setPoint(CurvePoint(x: 64, y: 50))
+        check(editor.result[0].count == 3 && editor.result[1].count == 3 && editor.result[1][1].y == 50 && editor.result[2].isEmpty,
+              "curve editor adds and moves points per channel")
+        controller.performUndo(nil)
+        controller.performUndo(nil)
+
+        // A flat grey canvas for the retouching tools.
+        model.options.shapeAsLayer = false
+        model.foreground = grey
+        drag(.shapeRect, from: CGPoint(x: -10, y: -10), to: CGPoint(x: 650, y: 430))
+        check(pixel(5, 5) == grey && pixel(630, 410) == grey, "canvas filled with grey")
+
+        // Dodge and burn.
+        model.options.brushSize = 30
+        model.options.hardness = 0.5
+        model.options.exposure = 0.5
+        drag(.dodge, from: CGPoint(x: 250, y: 50), to: CGPoint(x: 350, y: 50))
+        check(pixel(300, 50).r > 138 && pixel(300, 75) == grey, "dodge lightens under the brush (128 → \(pixel(300, 50).r))")
+        check(lastStep() == Tool.dodge.title, "dodge is one undo step")
+        drag(.burn, from: CGPoint(x: 250, y: 100), to: CGPoint(x: 350, y: 100))
+        check(pixel(300, 100).r < 118, "burn darkens under the brush (128 → \(pixel(300, 100).r))")
+
+        // Spot healing, healing from a chosen source, content-aware fill.
+        model.options.hardness = 1
+        model.options.brushSize = 12
+        model.foreground = .black
+        click(.brush, at: CGPoint(x: 300, y: 200))
+        check(pixel(300, 200) == .black, "blemish painted")
+        model.options.brushSize = 30
+        drag(.heal, from: CGPoint(x: 297, y: 200), to: CGPoint(x: 303, y: 200))
+        check(nearGrey(pixel(300, 200)) && nearGrey(pixel(296, 203)), "spot healing removes the blemish (\(pixel(300, 200).r))")
+        check(lastStep() == Tool.heal.title, "healing is one undo step")
+        model.options.brushSize = 12
+        click(.brush, at: CGPoint(x: 500, y: 300))
+        model.options.brushSize = 30
+        click(.heal, at: CGPoint(x: 400, y: 300), modifiers: .option)
+        drag(.heal, from: CGPoint(x: 497, y: 300), to: CGPoint(x: 503, y: 300))
+        check(nearGrey(pixel(500, 300)), "healing from an Option-clicked source removes the blemish (\(pixel(500, 300).r))")
+        model.options.brushSize = 20
+        click(.brush, at: CGPoint(x: 150, y: 300))
+        check(pixel(150, 300) == .black, "second blemish painted")
+        drag(.marqueeRect, from: CGPoint(x: 132, y: 282), to: CGPoint(x: 168, y: 318))
+        controller.contentAwareFill(nil)
+        check(nearGrey(pixel(150, 300)) && nearGrey(pixel(142, 308)), "content-aware fill replaces the selection (\(pixel(150, 300).r))")
+        check(lastStep() == "Content-Aware Fill", "content-aware fill is one undo step")
+        controller.deselect(nil)
+
+        // Vector shape layers stay sharp when transformed.
+        model.options.shapeAsLayer = true
+        model.options.opacity = 1
+        model.foreground = red
+        drag(.shapeEllipse, from: CGPoint(x: 100, y: 100), to: CGPoint(x: 200, y: 180))
+        check(model.document.layers.count == 2 && model.document.activeLayer.shape != nil && pixel(150, 140) == red,
+              "ellipse tool makes a vector shape layer")
+        check(model.document.layers[0].bitmap[150, 140] == grey, "the shape did not touch the layer below")
+        controller.transformLayer(scaleX: 2, scaleY: 2, degrees: 0)
+        let crisp = ShapeContent.ellipse(x0: 50, y0: 60, x1: 250, y1: 220, fill: red).rasterized(width: 640, height: 420)
+        let shapeError = difference(model.document.activeLayer.bitmap, crisp)
+        check(model.document.activeLayer.shape != nil && shapeError <= 2,
+              "a scaled shape is redrawn from its path, not resampled (max difference \(shapeError))")
+
+        // Pen tool: path to shape layer, and path to selection.
+        controller.selectTool(.pen)
+        for p in [CGPoint(x: 400, y: 60), CGPoint(x: 480, y: 60), CGPoint(x: 440, y: 130)] {
+            canvas.toolDown(at: p)
+            canvas.toolUp(at: p)
+        }
+        check(canvas.penAnchors.count == 3, "pen tool collects anchors")
+        canvas.finishPenPath()
+        check(model.document.layers.count == 3 && model.document.activeLayer.shape?.anchors.count == 3 && pixel(440, 80) == red,
+              "pen path becomes a shape layer")
+        check(lastStep() == "Pen Shape" && canvas.penAnchors.isEmpty, "pen shape is one undo step")
+        controller.selectTool(.pen)
+        canvas.toolDown(at: CGPoint(x: 520, y: 40))
+        canvas.toolDragged(to: CGPoint(x: 540, y: 40))
+        canvas.toolUp(at: CGPoint(x: 540, y: 40))
+        for p in [CGPoint(x: 600, y: 40), CGPoint(x: 560, y: 110)] {
+            canvas.toolDown(at: p)
+            canvas.toolUp(at: p)
+        }
+        controller.pathToSelection(nil)
+        check(model.document.selection?[560, 60] == 255 && model.document.selection?[530, 100] == 0 && model.document.layers.count == 3,
+              "pen path becomes a selection")
+        controller.deselect(nil)
+
+        // Groups.
+        controller.groupLayers(nil)
+        let groupIndex = model.document.layers.firstIndex { $0.isGroup } ?? -1
+        check(model.document.layers.count == 4 && groupIndex == 3
+              && model.document.layers[2].parentID == model.document.layers[3].id, "Group Layer wraps the layer in a group")
+        if groupIndex >= 0 {
+            model.selectLayer(groupIndex, editMask: false)
+            check(!model.canPaintOnActiveLayer, "groups cannot be painted on directly")
+            model.perform("Hide Group") { $0.layers[groupIndex].visible = false }
+            check(pixel(440, 80) != red, "hiding a group hides its members")
+            controller.performUndo(nil)
+            check(pixel(440, 80) == red, "undo shows the group again")
+            drag(.move, from: CGPoint(x: 440, y: 80), to: CGPoint(x: 440, y: 180))
+            check(pixel(440, 180) == red && pixel(440, 75) != red && model.document.layers[2].shape != nil,
+                  "moving a group moves its members and keeps them vector")
+            let rowsBefore = controller.layersPanel.rows.count
+            controller.toggleGroupCollapsed(at: groupIndex)
+            check(rowsBefore == 4 && controller.layersPanel.rows.count == 3, "collapsing a group hides its rows in the layers panel")
+            controller.toggleGroupCollapsed(at: groupIndex)
+            let grouped = model.document
+            controller.ungroupLayers(nil)
+            check(model.document.layers.count == 3 && !model.document.layers.contains { $0.isGroup || $0.parentID != nil },
+                  "Ungroup releases the members")
+            controller.performUndo(nil)
+            check(model.document == grouped, "undo restores the group")
+            model.selectLayer(groupIndex, editMask: false)
+            let beforeMerge = model.document.flattenedBitmap()
+            controller.mergeDown(nil)
+            check(model.document.layers.count == 3 && !model.document.layers.contains { $0.isGroup }
+                  && difference(model.document.flattenedBitmap(), beforeMerge) <= 1, "merging a group keeps the picture")
+            controller.performUndo(nil)
+        }
+
+        // Placed images keep their source, so scaling down and back up loses nothing.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("photofun-pro-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        var checker = Bitmap(width: 200, height: 120, fill: .white)
+        for y in 0..<120 {
+            for x in 0..<200 where (x / 10 + y / 10) % 2 == 0 { checker[x, y] = RGBA(r: 20, g: 90, b: 200) }
+        }
+        let checkerURL = dir.appendingPathComponent("checker.png")
+        try? ImageCodec.export(checker, to: checkerURL, format: .png)
+        check(canvas.registeredDraggedTypes.contains(.fileURL), "the canvas accepts dropped files")
+        model.selectLayer(model.document.layers.count - 1, editMask: false)
+        controller.placeFiles([checkerURL], at: CGPoint(x: 320, y: 300))
+        let placedBox = model.document.contentBounds(at: model.document.activeIndex)
+        check(model.document.activeLayer.smart?.source == checker && model.document.activeLayer.name == "checker",
+              "a dropped file becomes a placed layer that keeps its original pixels")
+        check(placedBox == IntRect(x: 220, y: 240, width: 200, height: 120), "it lands where it was dropped (\(String(describing: placedBox)))")
+        check(canvas.isTransforming, "placing starts a free transform")
+        canvas.cancelFreeTransform()
+        check(model.document.activeLayer.smart != nil, "cancelling the transform keeps the placed layer")
+        let placedPixels = model.document.activeLayer.bitmap
+        controller.transformLayer(scaleX: 0.25, scaleY: 0.25, degrees: 0)
+        let small = model.document.contentBounds(at: model.document.activeIndex)
+        check(small?.width == 50 && small?.height == 30, "placed layer scales down")
+        controller.transformLayer(scaleX: 4, scaleY: 4, degrees: 0)
+        let regrown = difference(model.document.activeLayer.bitmap, placedPixels)
+        check(regrown <= 2, "scaling a placed layer back up restores every pixel (max difference \(regrown))")
+
+        // Guides, snapping, rulers.
+        controller.addGuide(vertical: true, position: 100)
+        controller.addGuide(vertical: false, position: 210)
+        check(model.document.guides.count == 2 && model.options.showGuides, "guides are added")
+        model.options.snap = true
+        drag(.move, from: CGPoint(x: 320, y: 300), to: CGPoint(x: 203, y: 300))
+        check(model.document.contentBounds(at: model.document.activeIndex)?.x == 100,
+              "a moved layer snaps to a guide (left edge at \(model.document.contentBounds(at: model.document.activeIndex)?.x ?? -1))")
+        model.options.snap = false
+        drag(.move, from: CGPoint(x: 200, y: 300), to: CGPoint(x: 203, y: 300))
+        check(model.document.contentBounds(at: model.document.activeIndex)?.x == 103, "with snapping off it moves freely")
+        model.options.snap = true
+        controller.setRulersVisible(false)
+        check(!controller.rulersVisible, "rulers hide")
+        controller.setRulersVisible(true)
+        check(controller.rulersVisible, "rulers show")
+
+        // Align and distribute.
+        controller.align(.left)
+        check(model.document.contentBounds(at: model.document.activeIndex)?.x == 0, "align left edges to the canvas")
+        controller.align(.verticalCenter)
+        let aligned = model.document.contentBounds(at: model.document.activeIndex) ?? .zero
+        check(aligned.y + aligned.height / 2 == 210, "align vertical centres to the canvas")
+        controller.align(.right)
+        check(model.document.contentBounds(at: model.document.activeIndex)?.maxX == 640, "align right edges to the canvas")
+        controller.distribute(horizontally: true)
+        let doc = model.document
+        let centres = doc.siblings(of: doc.activeIndex).compactMap { i -> Double? in
+            guard !doc.layers[i].locked, let b = doc.contentBounds(at: i) else { return nil }
+            return Double(b.x) + Double(b.width) / 2
+        }.sorted()
+        var even = centres.count >= 3
+        if centres.count >= 3 {
+            let step = (centres[centres.count - 1] - centres[0]) / Double(centres.count - 1)
+            for i in 1..<centres.count where abs(centres[i] - centres[i - 1] - step) > 1.5 { even = false }
+        }
+        check(even && lastStep() == "Distribute Horizontally", "distribute spaces the layers evenly (\(centres))")
+
+        // Rich text: mixed colours, wrapping, alignment.
+        let rich = NSMutableAttributedString(string: "Red ", attributes: [
+            .font: NSFont.boldSystemFont(ofSize: 40), .foregroundColor: NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)])
+        rich.append(NSAttributedString(string: "Blue", attributes: [
+            .font: NSFont.systemFont(ofSize: 40), .foregroundColor: NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1)]))
+        var richText = TextContent(string: rich.string, fontSize: 40, color: red, x: 30, y: 340)
+        richText.rtf = rich.rtf(from: NSRange(location: 0, length: rich.length), documentAttributes: [:])
+        controller.setText(richText, layerIndex: nil)
+        var redPixels = 0, bluePixels = 0
+        let richBitmap = model.document.activeLayer.bitmap
+        for y in 330..<420 {
+            for x in 0..<400 {
+                let p = richBitmap[x, y]
+                if p.a > 200 && p.r > 200 && p.b < 60 { redPixels += 1 }
+                if p.a > 200 && p.b > 200 && p.r < 60 { bluePixels += 1 }
+            }
+        }
+        check(redPixels > 50 && bluePixels > 50 && model.document.activeLayer.text?.rtf != nil,
+              "one text layer mixes styles (\(redPixels) red, \(bluePixels) blue pixels)")
+        let richIndex = model.document.activeIndex
+
+        model.foreground = .black
+        var wrapped = TextContent(string: "wrap wrap wrap wrap wrap wrap", fontSize: 24, color: .black, x: 250, y: 240)
+        controller.setText(wrapped, layerIndex: nil)
+        let oneLine = model.document.contentBounds(at: model.document.activeIndex) ?? .zero
+        wrapped.boxWidth = 150
+        controller.setText(wrapped, layerIndex: model.document.activeIndex)
+        let boxed = model.document.contentBounds(at: model.document.activeIndex) ?? .zero
+        check(oneLine.width > 200 && boxed.width <= 152 && boxed.height > oneLine.height * 2,
+              "text wraps to its box width (\(oneLine.width)×\(oneLine.height) → \(boxed.width)×\(boxed.height))")
+        wrapped.string = "Hi"
+        wrapped.boxWidth = 180
+        wrapped.alignment = 2
+        controller.setText(wrapped, layerIndex: model.document.activeIndex)
+        let rightAligned = model.document.contentBounds(at: model.document.activeIndex) ?? .zero
+        check(rightAligned.x > 250 + 120 && rightAligned.maxX <= 250 + 182, "right-aligned text sits at the right of its box (x \(rightAligned.x))")
+        controller.performUndo(nil)
+
+        // The text dialog's styling controls.
+        let textDialog = TextDialog(existing: nil, defaultSize: 36, color: red)
+        let textDialogView = textDialog.makeView()
+        textDialog.textView.insertText("Hello World", replacementRange: NSRange(location: 0, length: 0))
+        check(textDialog.content()?.string == "Hello World" && textDialog.content()?.rtf == nil, "uniform text stays plain")
+        textDialog.textView.setSelectedRange(NSRange(location: 0, length: 5))
+        textDialog.setColor(NSColor(srgbRed: 0, green: 0, blue: 1, alpha: 1))
+        textDialog.toggleTrait(.boldFontMask)
+        let styled = textDialog.content()
+        check(styled?.rtf != nil && styled?.string == "Hello World", "styling part of the text makes it rich text")
+        if let styled = styled {
+            let attributed = ImageCodec.attributedString(for: styled)
+            let first = attributed.attribute(.foregroundColor, at: 0, effectiveRange: nil) as? NSColor
+            let later = attributed.attribute(.foregroundColor, at: 8, effectiveRange: nil) as? NSColor
+            let firstBlue = first?.usingColorSpace(.sRGB)?.blueComponent ?? 0, laterRed = later?.usingColorSpace(.sRGB)?.redComponent ?? 0
+            check(firstBlue > 0.9 && laterRed > 0.9, "the styled ranges survive being stored")
+        }
+
+        // Screenshot of the window: two-column tools, rulers, guides, groups, vector and placed layers.
+        model.selectLayer(richIndex, editMask: false)
+        controller.selectTool(.move)
+        controller.window?.displayIfNeeded()
+        screenshot(controller.window?.contentView, name: "shot4", directory: screenshotDirectory)
+
+        // Files.
+        let flat = model.document.flattenedBitmap()
+        do {
+            let native = dir.appendingPathComponent("pro.pfun")
+            try ImageCodec.save(model.document, to: native)
+            let loaded = try ImageCodec.loadDocument(from: native)
+            check(loaded.flattenedBitmap() == flat && loaded.guides == model.document.guides, "native format keeps the picture and guides")
+            check(loaded.layers.count == model.document.layers.count
+                  && loaded.layers.filter { $0.shape != nil }.count == 2
+                  && loaded.layers.contains { $0.smart?.source == checker }
+                  && loaded.layers.contains { $0.isGroup }
+                  && loaded.layers.contains { $0.text?.rtf != nil },
+                  "native format keeps groups, shapes, placed images and rich text editable")
+
+            let psd = dir.appendingPathComponent("pro.psd")
+            try ImageCodec.export(model.document, to: psd, format: .psd)
+            let reopened = try ImageCodec.loadDocument(from: psd)
+            let psdDifference = difference(reopened.flattenedBitmap(), flat)
+            check(reopened.layers.contains { $0.isGroup } && psdDifference <= 3,
+                  "PSD keeps the group and the picture (max difference \(psdDifference))")
+
+            for format in [ExportFormat.tiffCMYK, .jpegCMYK] {
+                let url = dir.appendingPathComponent(format == .tiffCMYK ? "print.tif" : "print.jpg")
+                try ImageCodec.export(model.document, to: url, format: format, dpi: 300)
+                let source = CGImageSourceCreateWithURL(url as CFURL, nil)
+                let image = source.flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+                check(image?.colorSpace?.model == .cmyk && image?.width == 640 && image?.height == 420,
+                      "\(format.title) export is a CMYK file")
+                if let back = ImageCodec.loadImage(from: url) {
+                    let p = back[150, 140]
+                    check(p.r > 180 && p.g < 110 && p.b < 110, "\(format.title) reads back with the right colours (\(p.r),\(p.g),\(p.b))")
+                } else {
+                    check(false, "\(format.title) can be read back")
+                }
+            }
+
+            let pdf = dir.appendingPathComponent("pro.pdf")
+            try ImageCodec.export(model.document, to: pdf, format: .pdf, dpi: 144)
+            let pdfDocument = CGPDFDocument(pdf as CFURL)
+            let box = pdfDocument?.page(at: 1)?.getBoxRect(.mediaBox) ?? .zero
+            check(pdfDocument?.numberOfPages == 1 && abs(box.width - 320) < 0.5 && abs(box.height - 210) < 0.5,
+                  "PDF export has one page at the physical size (\(box.width)×\(box.height) pt at 144 dpi)")
+
+            let svg = dir.appendingPathComponent("pro.svg")
+            try ImageCodec.export(model.document, to: svg, format: .svg)
+            let svgText = (try? String(contentsOf: svg, encoding: .utf8)) ?? ""
+            let parsed = try? XMLDocument(contentsOf: svg, options: [])
+            check(parsed?.rootElement()?.name == "svg" && svgText.contains("<path") && svgText.contains("<image"),
+                  "SVG export is valid XML with vector paths and embedded images (\(svgText.count) characters)")
+            if let image = NSImage(contentsOf: svg), let rendered = ImageCodec.bitmap(from: image) {
+                check(rendered.width > 0, "macOS can render the exported SVG (\(rendered.width)×\(rendered.height))")
+            } else {
+                print("skip  macOS could not render the exported SVG on this system")
+            }
+
+            // Metadata from the source photo is carried into exports.
+            model.imageProperties = [
+                kCGImagePropertyExifDictionary: [kCGImagePropertyExifLensModel: "PhotoFun 50mm", kCGImagePropertyExifISOSpeedRatings: [400]] as [CFString: Any],
+                kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFArtist: "Self Test", kCGImagePropertyTIFFModel: "TestCam"] as [CFString: Any],
+            ]
+            let photo = dir.appendingPathComponent("meta.jpg")
+            check(controller.export(to: photo, format: .jpeg, quality: 0.9), "export through the window controller")
+            let carried = ImageCodec.imageProperties(of: photo)
+            let exif = carried?[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            let tiff = carried?[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+            check(exif?[kCGImagePropertyExifLensModel] as? String == "PhotoFun 50mm" && tiff?[kCGImagePropertyTIFFArtist] as? String == "Self Test"
+                  && tiff?[kCGImagePropertyTIFFModel] as? String == "TestCam", "EXIF and TIFF metadata survive export")
+            check((exif?[kCGImagePropertyExifPixelXDimension] as? Int) == 640, "exported EXIF records the new pixel size")
+        } catch {
+            check(false, "pro file round trips threw \(error)")
+        }
+
+        // RAW development (best effort: a synthetic linear DNG; real camera files are not available here).
+        check(ImageCodec.isRAW(URL(fileURLWithPath: "/tmp/a.dng")) && ImageCodec.isRAW(URL(fileURLWithPath: "/tmp/a.CR2"))
+              && !ImageCodec.isRAW(checkerURL), "RAW files are recognised by type")
+        let dng = dir.appendingPathComponent("synthetic.dng")
+        try? syntheticDNG(width: 64, height: 48).write(to: dng)
+        if let developed = ImageCodec.developRAW(dng) {
+            let left = developed[4, 10], right = developed[59, 10]
+            check(developed.width == 64 && developed.height == 48 && Int(right.r) > Int(left.r) + 40,
+                  "a DNG is developed through the RAW pipeline (\(developed.width)×\(developed.height), \(left.r) → \(right.r))")
+            var brighter = RawSettings()
+            brighter.exposure = 1
+            if let pushed = ImageCodec.developRAW(dng, settings: brighter) {
+                check(Int(pushed[30, 10].r) > Int(developed[30, 10].r) + 10, "RAW exposure setting changes the development")
+            } else {
+                check(false, "RAW development with settings")
+            }
+            check(ImageCodec.rawWhiteBalance(dng) != nil, "RAW white balance is readable")
+            let rawDialog = RawDialog(url: dng)
+            check(rawDialog.makeView().frame.width > 0, "RAW dialog builds")
+        } else {
+            print("skip  the synthetic DNG was not accepted by the system RAW engine; RAW development is untested")
+        }
+
+        // Dialog views, rendered offscreen for inspection.
+        let curvesDialog = CurvesDialog(channels: [[CurvePoint(x: 0, y: 0), CurvePoint(x: 80, y: 50), CurvePoint(x: 170, y: 210),
+                                                    CurvePoint(x: 255, y: 255)]]) { _ in }
+        let curvesView = curvesDialog.makeView()
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: curvesView.frame.width + textDialogView.frame.width + 60,
+                                                height: max(curvesView.frame.height, textDialogView.frame.height) + 40),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        host.isReleasedWhenClosed = false
+        curvesView.setFrameOrigin(NSPoint(x: 20, y: 20))
+        textDialogView.setFrameOrigin(NSPoint(x: curvesView.frame.width + 40, y: 20))
+        host.contentView?.addSubview(curvesView)
+        host.contentView?.addSubview(textDialogView)
+        host.orderFront(nil)
+        screenshot(host.contentView, name: "shot5", directory: screenshotDirectory)
+        host.close()
+
+        controller.clearGuides(nil)
+        check(model.document.guides.isEmpty, "guides are cleared")
+        controller.performUndo(nil)
+        check(model.document.guides.count == 2, "clearing guides can be undone")
 
         controller.window?.close()
         return failures

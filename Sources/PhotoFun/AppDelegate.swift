@@ -62,9 +62,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func open(_ url: URL) {
         do {
-            let document = try ImageCodec.loadDocument(from: url)
+            let document: Document
+            if ImageCodec.isRAW(url) {
+                // Camera RAW files are developed first; the dialog chooses exposure and white balance.
+                guard let settings = RawDialog(url: url).run() else { return }
+                guard let bitmap = ImageCodec.developRAW(url, settings: settings) else {
+                    throw CodecError.unreadable(url.lastPathComponent)
+                }
+                document = Document(bitmap: bitmap)
+            } else {
+                document = try ImageCodec.loadDocument(from: url)
+            }
             let isNative = url.pathExtension.lowercased() == DocumentFile.fileExtension
-            show(document, title: url.lastPathComponent, url: isNative ? url : nil, historyName: "Open")
+            let controller = show(document, title: url.lastPathComponent, url: isNative ? url : nil, historyName: "Open")
+            // Keep the photo's metadata (camera, date, GPS…) so exports can carry it.
+            if !isNative { controller.model.imageProperties = ImageCodec.imageProperties(of: url) }
             NSDocumentController.shared.noteNewRecentDocumentURL(url)
         } catch {
             NSAlert(error: error).runModal()
@@ -152,6 +164,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("New…", #selector(newDocument(_:)), "n"),
             item("New from Clipboard", #selector(newFromClipboard(_:)), "n", [.command, .option]),
             item("Open…", #selector(openDocument(_:)), "o"),
+            item("Place…", #selector(C.placeImage(_:)), "p", [.command, .shift]),
             sep(),
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
             item("Save", #selector(C.saveDocument(_:)), "s"),
@@ -172,6 +185,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Fill with Foreground Color", #selector(C.fillForeground(_:)), "\u{8}", [.option]),
             item("Fill with Background Color", #selector(C.fillBackground(_:)), "\u{8}", [.command]),
             item("Stroke Selection…", #selector(C.strokeSelection(_:))),
+            item("Content-Aware Fill", #selector(C.contentAwareFill(_:)), "\u{8}", [.shift]),
             sep(),
             item("Free Transform", #selector(C.freeTransform(_:)), "t"),
             item("Transform Numeric…", #selector(C.transformLayer(_:)), "t", [.command, .option]),
@@ -202,6 +216,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Duplicate Layer", #selector(C.duplicateLayer(_:)), "j"),
             item("Delete Layer", #selector(C.deleteLayer(_:))),
             sep(),
+            item("New Group", #selector(C.newGroup(_:))),
+            item("Group Layer", #selector(C.groupLayers(_:)), "g"),
+            item("Ungroup", #selector(C.ungroupLayers(_:)), "g", [.command, .shift]),
+            sep(),
             menu("New Adjustment Layer", Operations.adjustments.enumerated().map {
                 item($0.element.menuTitle, #selector(C.newAdjustmentLayer(_:)), tag: $0.offset)
             }),
@@ -221,6 +239,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sep(),
             item("Move Layer Up", #selector(C.moveLayerUp(_:)), "]"),
             item("Move Layer Down", #selector(C.moveLayerDown(_:)), "["),
+            menu("Align", C.alignEdges.enumerated().map { item($0.element.title, #selector(C.alignLayer(_:)), tag: $0.offset) }),
+            menu("Distribute", [
+                item("Horizontally", #selector(C.distributeLayers(_:)), tag: 0),
+                item("Vertically", #selector(C.distributeLayers(_:)), tag: 1),
+            ]),
             sep(),
             item("Flip Layer Horizontal", #selector(C.flipLayerHorizontal(_:))),
             item("Flip Layer Vertical", #selector(C.flipLayerVertical(_:))),
@@ -238,6 +261,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Feather…", #selector(C.featherSelection(_:))),
             item("Expand…", #selector(C.expandSelection(_:))),
             item("Contract…", #selector(C.contractSelection(_:))),
+            sep(),
+            item("From Pen Path", #selector(C.pathToSelection(_:))),
         ]))
 
         main.addItem(menu("Filter", Operations.filters.enumerated().map {
@@ -249,6 +274,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Zoom Out", #selector(C.zoomOut(_:)), "-"),
             item("Fit on Screen", #selector(C.zoomToFit(_:)), "0"),
             item("Actual Pixels", #selector(C.zoomActual(_:)), "1"),
+            sep(),
+            item("Rulers", #selector(C.toggleRulers(_:)), "r"),
+            item("Guides", #selector(C.toggleGuides(_:)), ";"),
+            item("Snap", #selector(C.toggleSnap(_:)), ";", [.command, .shift]),
+            item("New Guide…", #selector(C.newGuide(_:))),
+            item("Clear Guides", #selector(C.clearGuides(_:))),
         ]))
 
         let windowMenuItem = menu("Window", [

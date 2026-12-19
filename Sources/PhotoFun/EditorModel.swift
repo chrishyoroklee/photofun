@@ -3,8 +3,8 @@ import PhotoFunCore
 
 enum Tool: Int, CaseIterable {
     case move, marqueeRect, marqueeEllipse, lasso, wand, crop, eyedropper
-    case brush, pencil, eraser, clone, bucket, gradient
-    case shapeRect, shapeEllipse, shapeLine, text, hand, zoom
+    case brush, pencil, eraser, clone, heal, dodge, burn, bucket, gradient
+    case shapeRect, shapeEllipse, shapeLine, pen, text, hand, zoom
 
     var title: String {
         switch self {
@@ -19,6 +19,10 @@ enum Tool: Int, CaseIterable {
         case .pencil: return "Pencil"
         case .eraser: return "Eraser"
         case .clone: return "Clone Stamp"
+        case .heal: return "Healing Brush"
+        case .dodge: return "Dodge"
+        case .burn: return "Burn"
+        case .pen: return "Pen"
         case .bucket: return "Paint Bucket"
         case .gradient: return "Gradient"
         case .shapeRect: return "Rectangle"
@@ -44,6 +48,10 @@ enum Tool: Int, CaseIterable {
         case .pencil: return "n"
         case .eraser: return "e"
         case .clone: return "s"
+        case .heal: return "a"
+        case .dodge: return "f"
+        case .burn: return "r"
+        case .pen: return "p"
         case .bucket: return "k"
         case .gradient: return "g"
         case .shapeRect: return "u"
@@ -68,6 +76,10 @@ enum Tool: Int, CaseIterable {
         case .pencil: return "pencil"
         case .eraser: return "eraser"
         case .clone: return "doc.on.doc"
+        case .heal: return "bandage"
+        case .dodge: return "sun.max"
+        case .burn: return "flame"
+        case .pen: return "pencil.tip"
         case .bucket: return "drop.fill"
         case .gradient: return "square.lefthalf.filled"
         case .shapeRect: return "rectangle"
@@ -79,7 +91,12 @@ enum Tool: Int, CaseIterable {
         }
     }
 
-    var usesBrush: Bool { self == .brush || self == .pencil || self == .eraser || self == .clone }
+    var usesBrush: Bool {
+        switch self {
+        case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn: return true
+        default: return false
+        }
+    }
 }
 
 struct ToolOptions {
@@ -95,6 +112,12 @@ struct ToolOptions {
     var shapeFilled = true
     var strokeWidth: Double = 4
     var fontSize: Double = 48
+    /// Rectangle and ellipse tools make vector shape layers instead of painting pixels.
+    var shapeAsLayer = true
+    /// Strength of the dodge and burn tools.
+    var exposure: Double = 0.5
+    var snap = true
+    var showGuides = true
 }
 
 /// Editing state for one open document: the image, its undo history and the current tool setup.
@@ -111,12 +134,16 @@ final class EditorModel {
     var fileURL: URL?
     var title: String
     private(set) var isDirty = false
+    /// Camera and file metadata (EXIF, GPS, IPTC…) of the opened image, written back on export.
+    var imageProperties: [CFString: Any]?
 
     /// Pixels changed; nil means everything (possibly including the canvas size).
     var onCanvasChanged: ((IntRect?) -> Void)?
     /// Layers, history, title or dirty flag changed.
     var onStateChanged: (() -> Void)?
     var onColorsChanged: (() -> Void)?
+    /// Something drawn over the image changed (selection outline, guides) but no pixels did.
+    var onOverlayChanged: (() -> Void)?
 
     /// Called before a change that should not land in the middle of an on-canvas interaction
     /// (the canvas uses it to apply a pending free transform first).
@@ -137,18 +164,37 @@ final class EditorModel {
     // MARK: Document mutation
 
     /// Replaces the document without recording history (used for live previews).
-    func setDocumentLive(_ newDocument: Document) {
+    /// `dirty` limits the redraw to the part of the picture that can have changed.
+    func setDocumentLive(_ newDocument: Document, dirty: IntRect? = nil) {
         let sizeChanged = newDocument.width != document.width || newDocument.height != document.height
         document = newDocument
         outlineCache = nil
         maskScratch = nil
         if sizeChanged {
             composite = document.flattenedBitmap()
+            onCanvasChanged?(nil)
+        } else if let rect = dirty {
+            let r = rect.intersection(document.bounds)
+            if !r.isEmpty { document.composite(into: &composite, rect: r) }
+            onCanvasChanged?(r)
         } else {
             document.composite(into: &composite)
+            onCanvasChanged?(nil)
         }
-        onCanvasChanged?(nil)
     }
+
+    /// Applies a change that touches no pixels (selection, guides, names) as one undo step,
+    /// without recompositing the picture.
+    func performOverlay(_ name: String, _ body: (inout Document) -> Void) {
+        beforeExternalChange?()
+        body(&document)
+        outlineCache = nil
+        onOverlayChanged?()
+        commit(name)
+    }
+
+    /// The largest distance any layer's effects reach beyond its pixels.
+    var maxStyleMargin: Int { document.layers.map { $0.style.margin }.max() ?? 0 }
 
     /// Edits the paint target (the active layer's pixels, or its mask) in place within `rect`
     /// without recording history. Used for brush strokes.
@@ -278,7 +324,18 @@ final class EditorModel {
         let layer = document.activeLayer
         if layer.locked { return "The layer is locked." }
         if !layer.visible { return "The layer is hidden." }
+        if !document.isEffectivelyVisible(document.activeIndex) { return "The layer's group is hidden." }
+        if layer.isGroup && !isEditingMask { return "A group has no pixels of its own. Select a layer inside it." }
         if layer.isAdjustment && !isEditingMask { return "Adjustment layers have no pixels. Add a mask to paint where it applies." }
+        return nil
+    }
+
+    /// Why the active layer (or group) cannot be moved or transformed, or nil if it can.
+    var moveBlockedReason: String? {
+        let doc = document
+        for i in doc.blockRange(at: doc.activeIndex) where doc.layers[i].locked { return "The layer is locked." }
+        if !doc.isEffectivelyVisible(doc.activeIndex) { return "The layer is hidden." }
+        if doc.activeLayer.isAdjustment { return "Adjustment layers have nothing to move." }
         return nil
     }
 

@@ -13,14 +13,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     let canvas: CanvasView
     var onClose: ((EditorWindowController) -> Void)?
 
-    private let scrollView = NSScrollView()
+    let scrollView = NSScrollView()
+    private(set) var horizontalRuler: RulerView!
+    private(set) var verticalRuler: RulerView!
+    private var rulerConstraints = [NSLayoutConstraint]()
+    private(set) var rulersVisible = true
     private let optionsBar = NSStackView()
     private var toolButtons = [Tool: NSButton]()
     private let statusLabel = makeLabel("")
     private let infoLabel = makeLabel("")
     private let foregroundWell = NSColorWell()
     private let backgroundWell = NSColorWell()
-    private let layersPanel: LayersPanel
+    let layersPanel: LayersPanel
     private let historyPanel: HistoryPanel
     private var statusMessage: String?
     private var didInitialFit = false
@@ -39,12 +43,17 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         super.init(window: window)
         window.delegate = self
         canvas.controller = self
+        layersPanel.controller = self
         buildInterface()
 
         model.onCanvasChanged = { [weak self] rect in
             self?.canvas.canvasChanged(rect)
-            if rect == nil { self?.updateStatus(cursor: nil) }
+            if rect == nil {
+                self?.updateStatus(cursor: nil)
+                self?.refreshRulers()
+            }
         }
+        model.onOverlayChanged = { [weak self] in self?.canvas.overlayChanged() }
         model.onStateChanged = { [weak self] in self?.stateChanged() }
         model.onColorsChanged = { [weak self] in self?.colorsChanged() }
         stateChanged()
@@ -64,7 +73,9 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         let palette = NSStackView()
         palette.orientation = .vertical
         palette.spacing = 2
+        palette.alignment = .leading
         palette.edgeInsets = NSEdgeInsets(top: 6, left: 5, bottom: 6, right: 5)
+        var paletteRow: NSStackView?
         for tool in Tool.allCases {
             let button = NSButton(title: "", target: self, action: #selector(toolButtonClicked(_:)))
             button.setButtonType(.pushOnPushOff)
@@ -79,7 +90,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             }
             button.widthAnchor.constraint(equalToConstant: 36).isActive = true
             button.heightAnchor.constraint(equalToConstant: 28).isActive = true
-            palette.addArrangedSubview(button)
+            // Two tools per row.
+            if let row = paletteRow, row.arrangedSubviews.count < 2 {
+                row.addArrangedSubview(button)
+            } else {
+                let row = NSStackView(views: [button])
+                row.orientation = .horizontal
+                row.spacing = 2
+                palette.addArrangedSubview(row)
+                paletteRow = row
+            }
             toolButtons[tool] = button
         }
 
@@ -101,6 +121,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         scrollView.borderType = .noBorder
         scrollView.drawsBackground = true
         scrollView.backgroundColor = NSColor(white: 0.22, alpha: 1)
+        clip.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(clipBoundsChanged(_:)),
+                                               name: NSView.boundsDidChangeNotification, object: clip)
+        horizontalRuler = RulerView(vertical: false, canvas: canvas, controller: self)
+        verticalRuler = RulerView(vertical: true, canvas: canvas, controller: self)
 
         // Side panel: colours, layers, history.
         for (well, selector) in [(foregroundWell, #selector(foregroundWellChanged(_:))),
@@ -135,7 +160,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        for view in [palette, optionsBar, scrollView, side, status] as [NSView] {
+        for view in [palette, optionsBar, scrollView, side, status, horizontalRuler, verticalRuler] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
@@ -147,7 +172,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
             palette.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
             palette.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            palette.widthAnchor.constraint(equalToConstant: 46),
+            palette.widthAnchor.constraint(equalToConstant: 84),
 
             status.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             status.trailingAnchor.constraint(equalTo: content.trailingAnchor),
@@ -159,8 +184,15 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             side.bottomAnchor.constraint(equalTo: status.topAnchor),
             side.widthAnchor.constraint(equalToConstant: 260),
 
-            scrollView.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
-            scrollView.leadingAnchor.constraint(equalTo: palette.trailingAnchor),
+            horizontalRuler.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
+            horizontalRuler.leadingAnchor.constraint(equalTo: palette.trailingAnchor),
+            horizontalRuler.trailingAnchor.constraint(equalTo: side.leadingAnchor),
+            verticalRuler.topAnchor.constraint(equalTo: horizontalRuler.bottomAnchor),
+            verticalRuler.leadingAnchor.constraint(equalTo: palette.trailingAnchor),
+            verticalRuler.bottomAnchor.constraint(equalTo: status.topAnchor),
+
+            scrollView.topAnchor.constraint(equalTo: horizontalRuler.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: verticalRuler.trailingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: side.leadingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: status.topAnchor),
 
@@ -168,6 +200,28 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             historyPanel.widthAnchor.constraint(equalTo: side.widthAnchor, constant: -20),
             historyPanel.heightAnchor.constraint(equalToConstant: 190),
         ])
+        rulerConstraints = [
+            horizontalRuler.heightAnchor.constraint(equalToConstant: RulerView.horizontalThickness),
+            verticalRuler.widthAnchor.constraint(equalToConstant: RulerView.verticalThickness),
+        ]
+        NSLayoutConstraint.activate(rulerConstraints)
+    }
+
+    @objc private func clipBoundsChanged(_ note: Notification) { refreshRulers() }
+
+    func refreshRulers() {
+        horizontalRuler?.needsDisplay = true
+        verticalRuler?.needsDisplay = true
+    }
+
+    func setRulersVisible(_ visible: Bool) {
+        rulersVisible = visible
+        rulerConstraints[0].constant = visible ? RulerView.horizontalThickness : 0
+        rulerConstraints[1].constant = visible ? RulerView.verticalThickness : 0
+        horizontalRuler.isHidden = !visible
+        verticalRuler.isHidden = !visible
+        window?.layoutIfNeeded()
+        refreshRulers()
     }
 
     private func addOption(_ view: NSView) { optionsBar.addArrangedSubview(view) }
@@ -217,6 +271,15 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         switch tool {
         case .brush, .eraser:
             size(); hardness(); opacity()
+        case .heal:
+            size(); hardness()
+            addOption(makeLabel("Paint over a blemish · Option-click chooses where to copy texture from", color: .secondaryLabelColor))
+        case .dodge, .burn:
+            size(); hardness()
+            addSliderOption("Exposure", min: 1, max: 100, value: model.options.exposure * 100, suffix: "%") { model.options.exposure = $0 / 100 }
+        case .pen:
+            addOption(makeLabel("Click adds corners, drag adds curves · Return fills the shape · Esc cancels", color: .secondaryLabelColor))
+            addOption(ClosureButton(title: "Make Selection") { [weak self] in self?.canvas.penPathToSelection() })
         case .clone:
             size(); hardness(); opacity()
             addOption(makeLabel("Option-click sets the source", color: .secondaryLabelColor))
@@ -238,6 +301,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             }
             opacity()
         case .shapeRect, .shapeEllipse:
+            addCheckboxOption("Vector Layer", checked: model.options.shapeAsLayer) { model.options.shapeAsLayer = $0 }
             addCheckboxOption("Fill", checked: model.options.shapeFilled) { model.options.shapeFilled = $0 }
             addSliderOption("Stroke", min: 1, max: 100, value: model.options.strokeWidth, suffix: " px") { model.options.strokeWidth = $0 }
             opacity()
@@ -248,7 +312,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             addSliderOption("Size", min: 6, max: 400, value: model.options.fontSize, suffix: " pt") { model.options.fontSize = $0 }
             addOption(makeLabel("Click on the canvas to add text", color: .secondaryLabelColor))
         case .move:
-            addOption(makeLabel("Drag to move the layer, or the selected pixels", color: .secondaryLabelColor))
+            addCheckboxOption("Snap", checked: model.options.snap) { model.options.snap = $0 }
+            addOption(makeLabel("Drag to move the layer, group, selected pixels, or a guide", color: .secondaryLabelColor))
         case .crop:
             addOption(makeLabel("Drag a rectangle, then press Return", color: .secondaryLabelColor))
         case .eyedropper:
@@ -339,6 +404,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         clip.scroll(to: clip.constrainBoundsRect(target).origin)
         scrollView.reflectScrolledClipView(clip)
         updateStatus(cursor: nil)
+        refreshRulers()
     }
 
     @objc func zoomIn(_ sender: Any?) { setZoom(canvas.zoom * 1.5) }
@@ -421,17 +487,32 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             if let format = ExportFormat(rawValue: index) { panel?.allowedContentTypes = [format.utType] }
         }
         popup.controlSize = .regular
-        let row = NSStackView(views: [makeLabel("Format:", size: NSFont.systemFontSize), popup])
+        let quality = NSSlider(value: 92, minValue: 10, maxValue: 100, target: nil, action: nil)
+        quality.widthAnchor.constraint(equalToConstant: 100).isActive = true
+        let dpi = NSTextField(string: "300")
+        dpi.widthAnchor.constraint(equalToConstant: 50).isActive = true
+        let row = NSStackView(views: [makeLabel("Format:", size: NSFont.systemFontSize), popup,
+                                      makeLabel("JPEG quality:", size: NSFont.systemFontSize), quality,
+                                      makeLabel("Print dpi:", size: NSFont.systemFontSize), dpi])
         row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
-        row.frame = NSRect(x: 0, y: 0, width: 260, height: 40)
+        row.frame = NSRect(x: 0, y: 0, width: 640, height: 40)
         panel.accessoryView = row
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        let format = ExportFormat(pathExtension: url.pathExtension) ?? ExportFormat(rawValue: popup.indexOfSelectedItem) ?? .png
+        let format = ExportFormat(rawValue: popup.indexOfSelectedItem) ?? ExportFormat(pathExtension: url.pathExtension) ?? .png
+        export(to: url, format: format, quality: quality.doubleValue / 100, dpi: Double(dpi.stringValue) ?? 300)
+    }
+
+    /// Writes the document in the given format, carrying the source photo's metadata along.
+    @discardableResult
+    func export(to url: URL, format: ExportFormat, quality: Double = 0.92, dpi: Double = 300) -> Bool {
         do {
-            try ImageCodec.export(model.document, to: url, format: format)
+            try ImageCodec.export(model.document, to: url, format: format, quality: quality,
+                                  properties: model.imageProperties, dpi: max(1, dpi))
             showStatusMessage("Exported \(url.lastPathComponent)")
+            return true
         } catch {
             NSAlert(error: error).runModal()
+            return false
         }
     }
 
@@ -451,11 +532,35 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
              #selector(strokeSelection(_:)):
             return doc.effectiveSelection != nil
         case #selector(deleteLayer(_:)):
-            return doc.layers.count > 1
-        case #selector(mergeDown(_:)), #selector(moveLayerDown(_:)):
-            return doc.activeIndex > 0
+            return doc.layers.count > doc.blockRange(at: doc.activeIndex).count
+        case #selector(mergeDown(_:)):
+            item.title = doc.activeLayer.isGroup ? "Merge Group" : "Merge Down"
+            return canMergeDown
+        case #selector(moveLayerDown(_:)):
+            var copy = doc
+            return copy.moveLayerDown(at: doc.activeIndex) != nil
         case #selector(moveLayerUp(_:)):
-            return doc.activeIndex < doc.layers.count - 1
+            var copy = doc
+            return copy.moveLayerUp(at: doc.activeIndex) != nil
+        case #selector(ungroupLayers(_:)):
+            return doc.activeLayer.isGroup
+        case #selector(distributeLayers(_:)):
+            return doc.siblings(of: doc.activeIndex).filter { doc.contentBounds(at: $0) != nil }.count >= 3
+        case #selector(contentAwareFill(_:)):
+            return doc.effectiveSelection != nil
+        case #selector(toggleRulers(_:)):
+            item.state = rulersVisible ? .on : .off
+            return true
+        case #selector(toggleGuides(_:)):
+            item.state = model.options.showGuides ? .on : .off
+            return true
+        case #selector(toggleSnap(_:)):
+            item.state = model.options.snap ? .on : .off
+            return true
+        case #selector(clearGuides(_:)):
+            return !doc.guides.isEmpty
+        case #selector(pathToSelection(_:)):
+            return canvas.penAnchors.count >= 2
         case #selector(paste(_:)):
             return NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil)
         case #selector(addLayerMaskFromSelection(_:)):
@@ -471,11 +576,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             item.state = model.isEditingMask ? .on : .off
             return doc.activeLayer.mask != nil
         case #selector(editAdjustment(_:)):
-            return doc.activeLayer.adjustment.map { !Operations.params(for: $0.kind).isEmpty } ?? false
+            return doc.activeLayer.adjustment.map { $0.kind == .curves || !Operations.params(for: $0.kind).isEmpty } ?? false
         case #selector(editText(_:)):
             return doc.activeLayer.text != nil
-        case #selector(layerStyle(_:)), #selector(rasterizeLayer(_:)), #selector(freeTransform(_:)),
-             #selector(transformLayer(_:)), #selector(flipLayerHorizontal(_:)), #selector(flipLayerVertical(_:)):
+        case #selector(layerStyle(_:)), #selector(rasterizeLayer(_:)),
+             #selector(flipLayerHorizontal(_:)), #selector(flipLayerVertical(_:)):
+            return !doc.activeLayer.isAdjustment && !doc.activeLayer.isGroup
+        case #selector(freeTransform(_:)), #selector(transformLayer(_:)), #selector(alignLayer(_:)):
             return !doc.activeLayer.isAdjustment
         default:
             return true
@@ -487,11 +594,21 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func performUndo(_ sender: Any?) { canvas.cancelInteraction(); model.undo() }
     @objc func performRedo(_ sender: Any?) { canvas.cancelInteraction(); model.redo() }
 
-    private func requirePaintableLayer() -> Bool {
+    func requirePaintableLayer() -> Bool {
         if model.canPaintOnActiveLayer { return true }
         NSSound.beep()
         showStatusMessage(model.paintBlockedReason ?? "")
         return false
+    }
+
+    /// Merge Down works on two plain layers in the same group; on a group it merges the group.
+    var canMergeDown: Bool {
+        let doc = model.document
+        let i = doc.activeIndex
+        if doc.activeLayer.isGroup { return true }
+        guard i > 0 else { return false }
+        let lower = doc.layers[i - 1]
+        return !lower.isGroup && !lower.isAdjustment && lower.parentID == doc.layers[i].parentID
     }
 
     @discardableResult
@@ -578,7 +695,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     @objc func transformLayer(_ sender: Any?) {
-        guard requirePaintableLayer(),
+        guard model.moveBlockedReason == nil,
               let input = Prompt.fields(title: "Transform", message: "Scales and rotates the layer, or the selected pixels.",
                                         fields: [("Width (%):", "100"), ("Height (%):", "100"), ("Rotate (°):", "0")]),
               let sx = Double(input[0]), let sy = Double(input[1]), let angle = Double(input[2]), sx > 0, sy > 0 else { return }
@@ -586,22 +703,26 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func transformLayer(scaleX: Double, scaleY: Double, degrees: Double) {
-        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
+        guard model.moveBlockedReason == nil else { NSSound.beep(); return }
         model.perform("Transform") { d in
-            let layer = d.layers[d.activeIndex].bitmap
-            let selection = d.effectiveSelection
-            let floating = selection.map { layer.masked(by: $0) } ?? layer
-            guard let box = floating.contentBounds() else { return }
-            let px = Double(box.x) + Double(box.width) / 2, py = Double(box.y) + Double(box.height) / 2
-            let moved = floating.transformed(scaleX: scaleX, scaleY: scaleY, degrees: degrees, pivotX: px, pivotY: py)
-            if let sel = selection {
+            let index = d.activeIndex
+            if let selection = d.effectiveSelection, !d.layers[index].isGroup {
+                let layer = d.layers[index].bitmap
+                let floating = layer.masked(by: selection)
+                guard let box = floating.contentBounds() else { return }
+                let px = Double(box.x) + Double(box.width) / 2, py = Double(box.y) + Double(box.height) / 2
                 var hole = layer
-                hole.clear(mask: sel)
-                hole.draw(moved, atX: 0, y: 0)
-                d.layers[d.activeIndex].bitmap = hole
+                hole.clear(mask: selection)
+                hole.draw(floating.transformed(scaleX: scaleX, scaleY: scaleY, degrees: degrees, pivotX: px, pivotY: py), atX: 0, y: 0)
+                d.layers[index].bitmap = hole
                 d.selection = nil
             } else {
-                d.layers[d.activeIndex].bitmap = moved
+                // Whole layers (and groups) go through the document so shapes and placed images stay sharp.
+                guard let box = d.contentBounds(at: index) else { return }
+                let affine = Affine.scaleRotate(scaleX: scaleX, scaleY: scaleY, degrees: degrees,
+                                                pivotX: Double(box.x) + Double(box.width) / 2,
+                                                pivotY: Double(box.y) + Double(box.height) / 2)
+                for i in d.blockRange(at: index) { d.transformLayer(at: i, by: affine) }
             }
         }
     }
@@ -609,16 +730,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     // MARK: Select
 
     override func selectAll(_ sender: Any?) {
-        model.perform("Select All") { $0.selection = Mask(width: $0.width, height: $0.height, fill: 255) }
+        model.performOverlay("Select All") { $0.selection = Mask(width: $0.width, height: $0.height, fill: 255) }
     }
 
     @objc func deselect(_ sender: Any?) {
         guard model.document.selection != nil else { return }
-        model.perform("Deselect") { $0.selection = nil }
+        model.performOverlay("Deselect") { $0.selection = nil }
     }
 
     @objc func invertSelection(_ sender: Any?) {
-        model.perform("Inverse") { d in
+        model.performOverlay("Inverse") { d in
             let inverted = (d.selection ?? Mask(width: d.width, height: d.height)).inverted()
             d.selection = inverted.isEmpty ? nil : inverted
         }
@@ -628,7 +749,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         guard model.document.effectiveSelection != nil,
               let input = Prompt.fields(title: name, fields: [(prompt, defaultValue)]),
               let amount = Double(input[0]), amount > 0 else { return }
-        model.perform(name) { d in
+        model.performOverlay(name) { d in
             guard let selection = d.selection else { return }
             let result = transform(selection, amount)
             d.selection = result.isEmpty ? nil : result
@@ -719,6 +840,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             model.setDocumentLive(doc)
         }
         let defaults = operation.params.map { $0.value }
+        if operation.kind == .curves && interactive {
+            let dialog = CurvesDialog(channels: Adjustment(kind: .curves).curveChannels) { preview(Adjustment.curves(channels: $0).values) }
+            if let channels = dialog.run(title: operation.name) {
+                preview(Adjustment.curves(channels: channels).values)
+                model.commit(operation.name)
+            } else {
+                model.setDocumentLive(original)
+            }
+            return
+        }
         if operation.params.isEmpty || !interactive {
             preview(defaults)
             model.commit(operation.name)
@@ -742,28 +873,34 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     @objc func deleteLayer(_ sender: Any?) {
-        guard model.document.layers.count > 1 else { NSSound.beep(); return }
-        model.perform("Delete Layer") { $0.deleteLayer(at: $0.activeIndex) }
+        let doc = model.document
+        guard doc.layers.count > doc.blockRange(at: doc.activeIndex).count else { NSSound.beep(); return }
+        model.perform(doc.activeLayer.isGroup ? "Delete Group" : "Delete Layer") { $0.deleteLayer(at: $0.activeIndex) }
     }
 
     @objc func mergeDown(_ sender: Any?) {
-        guard model.document.activeIndex > 0 else { NSSound.beep(); return }
-        model.perform("Merge Down") { $0.mergeDown(at: $0.activeIndex) }
+        guard canMergeDown else { NSSound.beep(); return }
+        if model.document.activeLayer.isGroup {
+            model.perform("Merge Group") { $0.mergeGroup(at: $0.activeIndex) }
+        } else {
+            model.perform("Merge Down") { $0.mergeDown(at: $0.activeIndex) }
+        }
     }
 
     @objc func mergeVisible(_ sender: Any?) { model.perform("Merge Visible") { $0.mergeVisibleToNewLayer() } }
     @objc func flattenImage(_ sender: Any?) { model.perform("Flatten Image") { $0.flatten() } }
 
+    /// Steps the layer (or group) up the stack; at a group's edge it moves into or out of the group.
     @objc func moveLayerUp(_ sender: Any?) {
-        let i = model.document.activeIndex
-        guard i < model.document.layers.count - 1 else { NSSound.beep(); return }
-        model.perform("Move Layer Up") { $0.moveLayer(from: i, to: i + 1) }
+        var probe = model.document
+        guard probe.moveLayerUp(at: probe.activeIndex) != nil else { NSSound.beep(); return }
+        model.perform("Move Layer Up") { $0.moveLayerUp(at: $0.activeIndex) }
     }
 
     @objc func moveLayerDown(_ sender: Any?) {
-        let i = model.document.activeIndex
-        guard i > 0 else { NSSound.beep(); return }
-        model.perform("Move Layer Down") { $0.moveLayer(from: i, to: i - 1) }
+        var probe = model.document
+        guard probe.moveLayerDown(at: probe.activeIndex) != nil else { NSSound.beep(); return }
+        model.perform("Move Layer Down") { $0.moveLayerDown(at: $0.activeIndex) }
     }
 
     @objc func flipLayerHorizontal(_ sender: Any?) {
@@ -853,6 +990,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             model.setDocumentLive(doc)
         }
         let name = "\(kind.displayName) Layer"
+        if kind == .curves && interactive {
+            let dialog = CurvesDialog(channels: Adjustment(kind: .curves).curveChannels) { preview(Adjustment.curves(channels: $0).values) }
+            if let channels = dialog.run(title: "New Curves Layer") {
+                preview(Adjustment.curves(channels: channels).values)
+                model.commit(name)
+            } else {
+                model.setDocumentLive(original)
+            }
+            return
+        }
         if params.isEmpty || !interactive {
             preview(values ?? params.map { $0.value })
             model.commit(name)
@@ -870,7 +1017,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     @objc func editAdjustment(_ sender: Any?) {
         guard let adjustment = model.document.activeLayer.adjustment else { NSSound.beep(); return }
         var params = Operations.params(for: adjustment.kind)
-        guard !params.isEmpty else { return }
+        guard !params.isEmpty || adjustment.kind == .curves else { return }
         for i in params.indices where i < adjustment.values.count { params[i].value = adjustment.values[i] }
         let original = model.document
         let model = self.model
@@ -878,6 +1025,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             var doc = original
             doc.layers[doc.activeIndex].adjustment = Adjustment(kind: adjustment.kind, values: v)
             model.setDocumentLive(doc)
+        }
+        if adjustment.kind == .curves {
+            let dialog = CurvesDialog(channels: adjustment.curveChannels) { preview(Adjustment.curves(channels: $0).values) }
+            if let channels = dialog.run(title: "Curves") {
+                preview(Adjustment.curves(channels: channels).values)
+                model.commit("Edit Curves")
+            } else {
+                model.setDocumentLive(original)
+            }
+            return
         }
         let dialog = SliderDialog(params: params) { preview($0) }
         if let chosen = dialog.run(title: adjustment.kind.displayName) {
@@ -891,7 +1048,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     // MARK: Layer style
 
     @objc func layerStyle(_ sender: Any?) {
-        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
+        guard !model.document.activeLayer.isAdjustment, !model.document.activeLayer.isGroup else { NSSound.beep(); return }
         let original = model.document
         let model = self.model
         let dialog = LayerStyleDialog(style: original.activeLayer.style, defaultColor: model.foreground) { style in
@@ -912,7 +1069,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     @objc func rasterizeLayer(_ sender: Any?) {
-        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
+        guard !model.document.activeLayer.isAdjustment, !model.document.activeLayer.isGroup else { NSSound.beep(); return }
         model.perform("Rasterize Layer") { $0.rasterizeLayer(at: $0.activeIndex) }
     }
 
@@ -939,26 +1096,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     private func promptForText(existing: TextContent?, layerIndex: Int?, at point: CGPoint) {
-        let families = ["System"] + NSFontManager.shared.availableFontFamilies
-        let popup = NSPopUpButton(frame: NSRect(x: 118, y: 0, width: 180, height: 26), pullsDown: false)
-        popup.addItems(withTitles: families)
-        if let current = existing?.fontName, let i = families.firstIndex(of: current) { popup.selectItem(at: i) }
-        let label = makeLabel("Font:", size: NSFont.systemFontSize)
-        label.alignment = .right
-        label.frame = NSRect(x: 0, y: 4, width: 110, height: 20)
-        let extra = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
-        extra.addSubview(label)
-        extra.addSubview(popup)
-        let defaultSize = existing?.fontSize ?? model.options.fontSize
-        guard let input = Prompt.fields(title: existing == nil ? "Add Text" : "Edit Text",
-                                        fields: [("Text:", existing?.string ?? ""), ("Size (pt):", "\(Int(defaultSize))")],
-                                        accessory: extra, okTitle: existing == nil ? "Add" : "Update"),
-              !input[0].isEmpty else { return }
-        let size = Double(input[1]).map { max(4, min(2000, $0)) } ?? defaultSize
-        model.options.fontSize = size
-        let family = popup.indexOfSelectedItem > 0 ? families[popup.indexOfSelectedItem] : nil
-        setText(TextContent(string: input[0], fontName: family, fontSize: size, color: existing?.color ?? model.foreground,
-                            x: existing?.x ?? Double(point.x), y: existing?.y ?? Double(point.y)), layerIndex: layerIndex)
+        let dialog = TextDialog(existing: existing, defaultSize: model.options.fontSize, color: existing?.color ?? model.foreground)
+        guard var content = dialog.run(title: existing == nil ? "Add Text" : "Edit Text",
+                                       okTitle: existing == nil ? "Add" : "Update"), !content.string.isEmpty else { return }
+        content.x = existing?.x ?? Double(point.x)
+        content.y = existing?.y ?? Double(point.y)
+        model.options.fontSize = content.fontSize
+        setText(content, layerIndex: layerIndex)
     }
 
     /// Creates a text layer, or re-renders an existing one when `layerIndex` is given.

@@ -83,7 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        shot: [1, 2, 3]
+        shot: [1, 2, 3, 4, 5]
     env:
       N: ${{ matrix.shot }}
     steps:

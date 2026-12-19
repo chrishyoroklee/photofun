@@ -85,6 +85,12 @@ public struct Adjustment: Equatable, Codable {
         return Adjustment(kind: .curves, values: values)
     }
 
+    /// Curves adjustment from four point lists (master, red, green, blue).
+    public static func curves(channels: [[CurvePoint]]) -> Adjustment {
+        func channel(_ i: Int) -> [CurvePoint] { i < channels.count ? channels[i] : [] }
+        return curves(master: channel(0), red: channel(1), green: channel(2), blue: channel(3))
+    }
+
     /// The four point lists of a curves adjustment (master, red, green, blue).
     public var curveChannels: [[CurvePoint]] {
         var out = [[CurvePoint]]()
