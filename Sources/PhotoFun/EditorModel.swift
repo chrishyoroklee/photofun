@@ -198,7 +198,8 @@ final class EditorModel {
     /// Masks are greyscale: colours paint as their luminance.
     func paintColor(_ color: RGBA) -> RGBA {
         guard isEditingMask else { return color }
-        let lum = UInt8((Int(color.r) * 77 + Int(color.g) * 150 + Int(color.b) * 29 + 128) >> 8)
+        let weighted: Int = Int(color.r) * 77 + Int(color.g) * 150 + Int(color.b) * 29
+        let lum = UInt8((weighted + 128) >> 8)
         return RGBA(r: lum, g: lum, b: lum, a: color.a)
     }
 
