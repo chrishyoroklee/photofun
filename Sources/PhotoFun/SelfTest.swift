@@ -1,4 +1,5 @@
 import AppKit
+import CoreImage
 import PhotoFunCore
 
 /// Headless smoke test: builds the real window and drives every tool and command through the
@@ -979,7 +980,23 @@ enum SelfTest {
             check(rawDialog.makeView().frame.width > 0, "RAW dialog builds")
             print("ok    RAW sample used: \(dng.lastPathComponent)")
         } else {
-            print("skip  no DNG was accepted by the system RAW engine; RAW development is untested")
+            // Say which stage gave up, so the cause is visible from the log.
+            var stage = "sample exists: \(FileManager.default.fileExists(atPath: dng.path)) (\(dng.lastPathComponent))"
+            if let filter = CIRAWFilter(imageURL: dng) {
+                stage += ", filter ok, native size \(filter.nativeSize)"
+                if let output = filter.outputImage {
+                    stage += ", output extent \(output.extent)"
+                    let made = CIContext().createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: ImageCodec.sRGB)
+                    stage += made == nil ? ", render failed" : ", render ok"
+                } else {
+                    stage += ", no output image"
+                }
+            } else {
+                stage += ", CIRAWFilter refused the file"
+            }
+            let viaImageIO = ImageCodec.loadImage(from: dng)
+            stage += ", Image I/O decode: \(viaImageIO.map { "\($0.width)×\($0.height)" } ?? "failed")"
+            print("skip  RAW development untested — \(stage)")
         }
 
         // Dialog views, rendered offscreen for inspection.
