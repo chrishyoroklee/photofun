@@ -117,7 +117,7 @@ extension EditorWindowController {
     func placeFiles(_ urls: [URL], at point: CGPoint?) {
         var placed = 0
         for url in urls {
-            let bitmap = ImageCodec.isRAW(url) ? ImageCodec.developRAW(url) : ImageCodec.loadImage(from: url)
+            let bitmap = (ImageCodec.isRAW(url) ? ImageCodec.developRAW(url) : nil) ?? ImageCodec.loadImage(from: url)
             guard let image = bitmap else {
                 showStatusMessage("“\(url.lastPathComponent)” could not be opened as an image.")
                 continue

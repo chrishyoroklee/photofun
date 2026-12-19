@@ -63,7 +63,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func open(_ url: URL) {
         do {
             let document: Document
-            if ImageCodec.isRAW(url) {
+            // A RAW file this macOS cannot develop falls through to the ordinary loader (embedded preview, or an error).
+            if ImageCodec.isRAW(url) && ImageCodec.canDevelopRAW(url) {
                 // Camera RAW files are developed first; the dialog chooses exposure and white balance.
                 guard let settings = RawDialog(url: url).run() else { return }
                 guard let bitmap = ImageCodec.developRAW(url, settings: settings) else {

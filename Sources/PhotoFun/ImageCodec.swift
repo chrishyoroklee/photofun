@@ -222,6 +222,12 @@ enum ImageCodec {
         return type.conforms(to: .rawImage)
     }
 
+    /// Whether the system RAW engine supports this particular file (camera support varies by macOS version).
+    static func canDevelopRAW(_ url: URL) -> Bool {
+        guard let filter = CIRAWFilter(imageURL: url) else { return false }
+        return filter.nativeSize.width >= 1 && filter.nativeSize.height >= 1
+    }
+
     /// Develops a camera RAW file. `maxSide` produces a smaller, faster preview.
     static func developRAW(_ url: URL, settings: RawSettings = RawSettings(), maxSide: Int? = nil) -> Bitmap? {
         guard let filter = CIRAWFilter(imageURL: url) else { return nil }
@@ -238,7 +244,9 @@ enum ImageCodec {
             filter.scaleFactor = Float(min(1, CGFloat(side) / max(native.width, native.height)))
             filter.isDraftModeEnabled = true
         }
-        guard let output = filter.outputImage else { return nil }
+        guard let output = filter.outputImage, !output.extent.isInfinite, output.extent.width >= 1, output.extent.height >= 1 else {
+            return nil
+        }
         let context = CIContext()
         guard let image = context.createCGImage(output, from: output.extent, format: .RGBA8, colorSpace: sRGB) else { return nil }
         return bitmap(from: image)

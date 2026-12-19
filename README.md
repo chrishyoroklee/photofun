@@ -21,16 +21,33 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
 
 - **Layers** — add, duplicate, delete, reorder, rename, hide, lock, opacity, 13 blend modes,
   merge down, merge visible, flatten.
+- **Layer groups** — New Group, Group Layer (⌘G), Ungroup (⇧⌘G); groups nest, collapse in the
+  layers panel, and can be hidden, moved, transformed, blended, aligned or merged as one.
+- **Vector shape layers** — the rectangle and ellipse tools (with “Vector Layer” ticked) and the
+  pen tool make shape layers that are redrawn from their path, so they stay sharp however often
+  they are scaled or rotated. Pen: click for corners, drag for curves, click the first point or
+  press Return to finish, Delete removes the last point; Select ▸ From Pen Path makes a selection
+  instead.
+- **Placed images** — File ▸ Place… (⇧⌘P), or drag image files onto the canvas. A placed layer
+  keeps its original pixels, so scaling it down and back up loses nothing.
 - **Layer masks** — add (reveal all, hide all, from selection), paint on the mask by clicking its
   thumbnail, disable, invert, apply, delete, load as selection.
 - **Adjustment layers** — any adjustment as a non-destructive layer with its own mask; Layer ▸ Edit
   Adjustment… changes its settings.
 - **Layer styles** — drop shadow, stroke and colour overlay (Layer ▸ Layer Style…), live and
   re-editable.
-- **Editable text** — text layers keep their string, font, size and colour; Layer ▸ Edit
-  Text… changes them. Painting on a text layer rasterises it.
+- **Editable text** — the text dialog styles the selected characters (font, size, bold, italic,
+  colour), so one layer can mix styles; alignment and an optional wrap width make paragraphs.
+  Layer ▸ Edit Text… reopens it. Painting on a text layer rasterises it.
 - **Painting** — brush (size, hardness, opacity), pencil, eraser, clone stamp, paint bucket,
   linear and radial gradients, rectangle / ellipse / line shapes, text.
+- **Retouching** — healing brush (paint over a blemish for spot healing, or Option-click a source
+  first), dodge and burn, and Edit ▸ Content-Aware Fill (⇧⌫) for the selected area.
+- **Guides, rulers, snapping** — rulers (⌘R) show pixel positions; drag out of a ruler, or use
+  View ▸ New Guide…, to add guides; the move tool drags them, and off the canvas removes them.
+  Moved layers and drawn shapes snap to guides, the canvas edges and its centre (⇧⌘; toggles).
+- **Align and distribute** — Layer ▸ Align lines the layer or group up with the selection or the
+  canvas; Layer ▸ Distribute spaces the layers of a group (or the top level) evenly.
 - **Selections** — rectangular and elliptical marquee, lasso, magic wand; add / subtract /
   intersect with Shift and Option; feather, expand, contract, inverse; fill and stroke.
 - **Edit** — snapshot undo/redo with a history panel, cut / copy / copy merged / paste through
@@ -38,13 +55,20 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
   kept until the layer is next edited), free transform with on-canvas handles (⌘T: drag handles
   to scale, outside to rotate, inside to move; Return applies, Esc cancels), numeric transform (⌥⌘T).
 - **Image** — image size (resample), canvas size, crop tool, crop to selection, rotate, flip.
-- **Adjustments** — brightness/contrast, levels, hue/saturation, color balance, threshold,
+- **Adjustments** — curves (per channel, click to add points), brightness/contrast, levels, hue/saturation, color balance, threshold,
   posterize, invert, desaturate. Sliders preview live.
 - **Filters** — gaussian blur, motion blur, unsharp mask, sharpen, noise, pixelate, vignette,
   emboss, find edges, sepia.
-- **Files** — opens PNG, JPEG, TIFF, HEIC and other Image I/O formats; exports PNG, JPEG, TIFF;
+- **Files** — opens PNG, JPEG, TIFF, HEIC and other Image I/O formats; camera RAW files open
+  through a development dialog (exposure, white balance, shadows, sharpening, noise reduction)
+  using the system RAW engine; exports PNG, JPEG (with quality), TIFF, CMYK TIFF and JPEG for
+  print, PDF at a chosen resolution, and SVG (shapes as paths, plain text as text, everything else
+  as embedded images); the source photo's EXIF, GPS and IPTC metadata is carried into exports;
   saves layered documents in its own `.pfun` format; opens and exports layered PSD (8-bit RGB or
-  greyscale, with layers, masks, blend modes and opacity).
+  greyscale, with layers, groups, masks, blend modes and opacity).
+- **Large photos** — the engine uses all cores. On a 24-megapixel image (4 cores, release build):
+  brush updates about 2 ms each, full recomposite 0.25 s, curves 0.08 s, gaussian blur 1.1 s.
+  Undo history is capped by memory (a quarter of RAM, at least 1 GB), dropping the oldest steps.
 
 ### Tool shortcuts
 
@@ -58,6 +82,8 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
 | C | Crop (Return applies, Esc cancels) | G | Gradient |
 | I | Eyedropper | U / Y / J | Rectangle / ellipse / line |
 | T | Text | H / Z | Hand / zoom |
+| A | Healing brush (Option-click sets a source) | F / R | Dodge / burn |
+| P | Pen | | |
 
 `X` swaps foreground and background, `D` resets them, `[` and `]` change the brush size.
 Pinch, or Command-scroll, zooms.
@@ -73,12 +99,25 @@ Pinch, or Command-scroll, zooms.
   pictures of the window, which CI publishes as the `screenshots` artifact.
 - `scripts/check-psd.py` — cross-checks PSD reading and writing against the independent
   `psd-tools` library (also run in CI).
+- `PHOTOFUN_BENCH=1 swift test -c release --filter BenchmarkTests` times the engine on a
+  24-megapixel document.
 
 ## Limitations
 
+- Editing is 8 bits per channel in sRGB. RAW files are developed once, on opening, into that
+  8-bit working image; there is no 16-bit or wide-gamut pipeline, and CMYK is an export
+  conversion (generic CMYK profile), not an editing mode.
+- RAW development relies on the camera support built into macOS. It could not be exercised by the
+  automated tests (see below), so treat it as untested.
+- Healing and content-aware fill copy texture from one best-matching nearby area and blend the
+  seam. They work well on skies, skin, walls and similar; they will not reconstruct structure
+  such as edges running through the filled area.
+- Vector shapes have a fill colour only (no stroke, gradients or boolean operations), and there is
+  no anchor editing after a path is finished.
+- No smart filters, artboards, linked files, layer comps, actions or channels panel.
 - PSD: 8-bit RGB and greyscale only (no 16-bit, CMYK, PSB or ZIP-compressed layers). Export bakes
-  layer styles into the pixels and merges each adjustment layer with the layers below it, because
-  those have no portable PSD representation here; text is exported as pixels. Use `.pfun` to keep
-  everything editable.
+  layer styles, shapes, placed images and text into pixels and merges each adjustment layer with
+  the layers below it. Use `.pfun` to keep everything editable.
+- SVG export falls back to a single flattened image when the document has adjustment layers or
+  masked groups; styled, wrapped or masked layers are embedded as images rather than paths or text.
 - Pixels moved off the canvas are kept only for the session, not saved to the file.
-- No vector paths, CMYK or 16-bit editing.

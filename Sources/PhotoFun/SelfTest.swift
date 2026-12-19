@@ -958,6 +958,8 @@ enum SelfTest {
         if let sample = ProcessInfo.processInfo.environment["PHOTOFUN_RAW_SAMPLE"], FileManager.default.fileExists(atPath: sample) {
             dng = URL(fileURLWithPath: sample)
         }
+        check(ImageCodec.canDevelopRAW(dng) == (ImageCodec.developRAW(dng, maxSide: 64) != nil),
+              "RAW support is detected before the development dialog is offered")
         if let developed = ImageCodec.developRAW(dng) {
             let w = developed.width, h = developed.height
             let left = developed[w / 10, h / 4], right = developed[w * 9 / 10, h / 4]
