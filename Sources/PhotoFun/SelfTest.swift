@@ -43,7 +43,7 @@ enum SelfTest {
         var orphanActions = [String]()
         func walk(_ menu: NSMenu) {
             for item in menu.items {
-                if let sub = item.submenu { walk(sub) }
+                if let sub = item.submenu { walk(sub); continue }
                 guard let action = item.action else { continue }
                 let responders: [NSObject?] = [controller, appDelegate, NSApp, controller.window]
                 if !responders.contains(where: { $0?.responds(to: action) ?? false }) {
@@ -182,7 +182,15 @@ enum SelfTest {
             var worst = 0
             let other = reloaded.layers[0].bitmap
             if other.data.count == flat.data.count {
-                for i in 0..<flat.data.count { worst = max(worst, abs(Int(flat.data[i]) - Int(other.data[i]))) }
+                // Image I/O decodes premultiplied, so compare colour weighted by alpha:
+                // nearly transparent pixels legitimately lose a little colour precision.
+                for i in stride(from: 0, to: flat.data.count, by: 4) {
+                    let a0 = Int(flat.data[i + 3]), a1 = Int(other.data[i + 3])
+                    worst = max(worst, abs(a0 - a1))
+                    for c in 0..<3 {
+                        worst = max(worst, abs(Int(flat.data[i + c]) * a0 - Int(other.data[i + c]) * a1) / 255)
+                    }
+                }
             } else {
                 worst = 255
             }
