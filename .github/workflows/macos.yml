@@ -1,0 +1,55 @@
+name: macOS build
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: |
+          set -o pipefail
+          swift build -c release 2>&1 | tee build.log || {
+            # Surface compiler errors as annotations so they are readable without the raw log.
+            grep -E "error:" build.log | sort -u | head -n 10 | while IFS= read -r line; do echo "::error::${line}"; done
+            grep -E "error:" build.log | sort -u | sed -n '11,20p' | while IFS= read -r line; do echo "::warning::${line}"; done
+            grep -E "error:" build.log | sort -u | sed -n '21,30p' | while IFS= read -r line; do echo "::notice::${line}"; done
+            exit 1
+          }
+
+      - name: Engine tests
+        run: |
+          set -o pipefail
+          swift test 2>&1 | tee test.log || {
+            grep -E "error:" test.log | sort -u | head -n 10 | while IFS= read -r line; do echo "::error::${line}"; done
+            exit 1
+          }
+
+      - name: App self-test
+        run: |
+          set -o pipefail
+          "$(swift build -c release --show-bin-path)/PhotoFun" --selftest 2>&1 | tee selftest.log || {
+            grep -E "^FAIL" selftest.log | head -n 10 | while IFS= read -r line; do echo "::error::${line}"; done
+            tail -n 8 selftest.log | while IFS= read -r line; do echo "::warning::${line}"; done
+            exit 1
+          }
+          echo "::notice::$(grep -c '^ok' selftest.log) self-test checks passed"
+
+      - name: Package app
+        run: |
+          scripts/build-app.sh
+          ditto -c -k --keepParent build/PhotoFun.app PhotoFun.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PhotoFun-macOS
+          path: PhotoFun.zip

@@ -1,0 +1,765 @@
+import AppKit
+import UniformTypeIdentifiers
+import PhotoFunCore
+
+/// What was last copied inside the app, so "paste" can put it back where it came from.
+enum InternalClipboard {
+    static var changeCount = -1
+    static var origin: (x: Int, y: Int)?
+}
+
+final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenuItemValidation {
+    let model: EditorModel
+    let canvas: CanvasView
+    var onClose: ((EditorWindowController) -> Void)?
+
+    private let scrollView = NSScrollView()
+    private let optionsBar = NSStackView()
+    private var toolButtons = [Tool: NSButton]()
+    private let statusLabel = makeLabel("")
+    private let infoLabel = makeLabel("")
+    private let foregroundWell = NSColorWell()
+    private let backgroundWell = NSColorWell()
+    private let layersPanel: LayersPanel
+    private let historyPanel: HistoryPanel
+    private var statusMessage: String?
+    private var didInitialFit = false
+
+    init(model: EditorModel) {
+        self.model = model
+        self.canvas = CanvasView(model: model)
+        self.layersPanel = LayersPanel(model: model)
+        self.historyPanel = HistoryPanel(model: model)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.minSize = NSSize(width: 900, height: 700)
+        window.tabbingMode = .disallowed
+        super.init(window: window)
+        window.delegate = self
+        canvas.controller = self
+        buildInterface()
+
+        model.onCanvasChanged = { [weak self] rect in
+            self?.canvas.canvasChanged(rect)
+            if rect == nil { self?.updateStatus(cursor: nil) }
+        }
+        model.onStateChanged = { [weak self] in self?.stateChanged() }
+        model.onColorsChanged = { [weak self] in self?.colorsChanged() }
+        stateChanged()
+        colorsChanged()
+        selectTool(model.tool)
+        window.center()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
+
+    // MARK: Interface construction
+
+    private func buildInterface() {
+        guard let content = window?.contentView else { return }
+
+        // Tool palette.
+        let palette = NSStackView()
+        palette.orientation = .vertical
+        palette.spacing = 2
+        palette.edgeInsets = NSEdgeInsets(top: 6, left: 5, bottom: 6, right: 5)
+        for tool in Tool.allCases {
+            let button = NSButton(title: "", target: self, action: #selector(toolButtonClicked(_:)))
+            button.setButtonType(.pushOnPushOff)
+            button.bezelStyle = .regularSquare
+            button.tag = tool.rawValue
+            button.toolTip = "\(tool.title) (\(tool.key.uppercased()))"
+            if let image = NSImage(systemSymbolName: tool.symbolName, accessibilityDescription: tool.title) {
+                button.image = image
+                button.imagePosition = .imageOnly
+            } else {
+                button.title = String(tool.title.prefix(2))
+            }
+            button.widthAnchor.constraint(equalToConstant: 36).isActive = true
+            button.heightAnchor.constraint(equalToConstant: 28).isActive = true
+            palette.addArrangedSubview(button)
+            toolButtons[tool] = button
+        }
+
+        // Options bar.
+        optionsBar.orientation = .horizontal
+        optionsBar.spacing = 8
+        optionsBar.alignment = .centerY
+        optionsBar.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+
+        // Canvas.
+        let clip = CenteringClipView()
+        clip.drawsBackground = true
+        clip.backgroundColor = NSColor(white: 0.22, alpha: 1)
+        scrollView.contentView = clip
+        scrollView.documentView = canvas
+        scrollView.hasVerticalScroller = true
+        scrollView.hasHorizontalScroller = true
+        scrollView.autohidesScrollers = true
+        scrollView.borderType = .noBorder
+        scrollView.drawsBackground = true
+        scrollView.backgroundColor = NSColor(white: 0.22, alpha: 1)
+
+        // Side panel: colours, layers, history.
+        for (well, selector) in [(foregroundWell, #selector(foregroundWellChanged(_:))),
+                                 (backgroundWell, #selector(backgroundWellChanged(_:)))] {
+            well.target = self
+            well.action = selector
+            well.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            well.heightAnchor.constraint(equalToConstant: 28).isActive = true
+        }
+        foregroundWell.toolTip = "Foreground colour"
+        backgroundWell.toolTip = "Background colour"
+        let swap = ClosureButton(title: "Swap") { [weak self] in self?.model.swapColors() }
+        swap.toolTip = "Swap foreground and background (X)"
+        let reset = ClosureButton(title: "Reset") { [weak self] in self?.model.resetColors() }
+        reset.toolTip = "Black and white (D)"
+        let colorRow = NSStackView(views: [foregroundWell, backgroundWell, swap, reset])
+        colorRow.spacing = 6
+        let colorHeader = makeLabel("COLOR", size: 10, color: .secondaryLabelColor)
+
+        let side = NSStackView(views: [colorHeader, colorRow, layersPanel, historyPanel])
+        side.orientation = .vertical
+        side.alignment = .leading
+        side.distribution = .fill
+        side.spacing = 10
+        side.edgeInsets = NSEdgeInsets(top: 10, left: 10, bottom: 10, right: 10)
+
+        // Status bar.
+        infoLabel.alignment = .right
+        let status = NSStackView(views: [statusLabel, infoLabel])
+        status.distribution = .fill
+        status.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        statusLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        for view in [palette, optionsBar, scrollView, side, status] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            content.addSubview(view)
+        }
+        NSLayoutConstraint.activate([
+            optionsBar.topAnchor.constraint(equalTo: content.topAnchor),
+            optionsBar.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            optionsBar.trailingAnchor.constraint(lessThanOrEqualTo: content.trailingAnchor),
+            optionsBar.heightAnchor.constraint(equalToConstant: 36),
+
+            palette.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
+            palette.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            palette.widthAnchor.constraint(equalToConstant: 46),
+
+            status.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            status.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            status.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+            status.heightAnchor.constraint(equalToConstant: 24),
+
+            side.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
+            side.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            side.bottomAnchor.constraint(equalTo: status.topAnchor),
+            side.widthAnchor.constraint(equalToConstant: 260),
+
+            scrollView.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: palette.trailingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: side.leadingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: status.topAnchor),
+
+            layersPanel.widthAnchor.constraint(equalTo: side.widthAnchor, constant: -20),
+            historyPanel.widthAnchor.constraint(equalTo: side.widthAnchor, constant: -20),
+            historyPanel.heightAnchor.constraint(equalToConstant: 190),
+        ])
+    }
+
+    private func addOption(_ view: NSView) { optionsBar.addArrangedSubview(view) }
+
+    private func addSliderOption(_ title: String, min: Double, max: Double, value: Double, suffix: String = "",
+                                 set: @escaping (Double) -> Void) {
+        let valueLabel = makeLabel("\(Int(value.rounded()))\(suffix)")
+        valueLabel.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        let slider = ClosureSlider(min: min, max: max, value: value) { [weak self] v in
+            set(v)
+            valueLabel.stringValue = "\(Int(v.rounded()))\(suffix)"
+            self?.canvas.needsDisplay = true
+        }
+        slider.widthAnchor.constraint(equalToConstant: 110).isActive = true
+        addOption(makeLabel(title + ":"))
+        addOption(slider)
+        addOption(valueLabel)
+    }
+
+    private func addCheckboxOption(_ title: String, checked: Bool, set: @escaping (Bool) -> Void) {
+        let box = ClosureButton(checkboxTitle: title, checked: checked) {}
+        box.onClick = { [unowned box] in set(box.state == .on) }
+        addOption(box)
+    }
+
+    private func rebuildOptionsBar() {
+        for view in optionsBar.arrangedSubviews {
+            optionsBar.removeArrangedSubview(view)
+            view.removeFromSuperview()
+        }
+        let tool = model.tool
+        let model = self.model
+        let name = makeLabel(tool.title, size: NSFont.systemFontSize)
+        name.font = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+        addOption(name)
+
+        func size() { addSliderOption("Size", min: 1, max: 400, value: model.options.brushSize, suffix: " px") { model.options.brushSize = $0 } }
+        func hardness() { addSliderOption("Hardness", min: 0, max: 100, value: model.options.hardness * 100, suffix: "%") { model.options.hardness = $0 / 100 } }
+        func opacity() { addSliderOption("Opacity", min: 1, max: 100, value: model.options.opacity * 100, suffix: "%") { model.options.opacity = $0 / 100 } }
+        func tolerance() { addSliderOption("Tolerance", min: 0, max: 255, value: model.options.tolerance) { model.options.tolerance = $0 } }
+        func feather() { addSliderOption("Feather", min: 0, max: 100, value: model.options.feather, suffix: " px") { model.options.feather = $0 } }
+        func fillOptions() {
+            addCheckboxOption("Contiguous", checked: model.options.contiguous) { model.options.contiguous = $0 }
+            addCheckboxOption("Sample All Layers", checked: model.options.sampleAllLayers) { model.options.sampleAllLayers = $0 }
+        }
+
+        switch tool {
+        case .brush, .eraser:
+            size(); hardness(); opacity()
+        case .clone:
+            size(); hardness(); opacity()
+            addOption(makeLabel("Option-click sets the source", color: .secondaryLabelColor))
+        case .pencil:
+            size(); opacity()
+        case .marqueeRect, .marqueeEllipse, .lasso:
+            feather()
+            addOption(makeLabel("Shift adds · Option subtracts", color: .secondaryLabelColor))
+        case .wand:
+            tolerance(); fillOptions(); feather()
+        case .bucket:
+            tolerance(); fillOptions(); opacity()
+        case .gradient:
+            addOption(ClosurePopUp(items: ["Linear", "Radial"], selected: model.options.gradientShape == .linear ? 0 : 1) {
+                model.options.gradientShape = $0 == 0 ? .linear : .radial
+            })
+            addCheckboxOption("Foreground to Transparent", checked: model.options.gradientToTransparent) {
+                model.options.gradientToTransparent = $0
+            }
+            opacity()
+        case .shapeRect, .shapeEllipse:
+            addCheckboxOption("Fill", checked: model.options.shapeFilled) { model.options.shapeFilled = $0 }
+            addSliderOption("Stroke", min: 1, max: 100, value: model.options.strokeWidth, suffix: " px") { model.options.strokeWidth = $0 }
+            opacity()
+        case .shapeLine:
+            addSliderOption("Width", min: 1, max: 100, value: model.options.strokeWidth, suffix: " px") { model.options.strokeWidth = $0 }
+            opacity()
+        case .text:
+            addSliderOption("Size", min: 6, max: 400, value: model.options.fontSize, suffix: " pt") { model.options.fontSize = $0 }
+            addOption(makeLabel("Click on the canvas to add text", color: .secondaryLabelColor))
+        case .move:
+            addOption(makeLabel("Drag to move the layer, or the selected pixels", color: .secondaryLabelColor))
+        case .crop:
+            addOption(makeLabel("Drag a rectangle, then press Return", color: .secondaryLabelColor))
+        case .eyedropper:
+            addOption(makeLabel("Click picks the foreground · Option-click the background", color: .secondaryLabelColor))
+        case .hand:
+            addOption(makeLabel("Drag to scroll", color: .secondaryLabelColor))
+        case .zoom:
+            addOption(makeLabel("Click zooms in · Option-click zooms out", color: .secondaryLabelColor))
+        }
+    }
+
+    // MARK: State updates
+
+    private func stateChanged() {
+        window?.title = model.title
+        window?.isDocumentEdited = model.isDirty
+        layersPanel.reload()
+        historyPanel.reload()
+        updateStatus(cursor: nil)
+    }
+
+    private func colorsChanged() {
+        foregroundWell.color = model.foreground.nsColor
+        backgroundWell.color = model.background.nsColor
+    }
+
+    func showStatusMessage(_ message: String) {
+        statusMessage = message
+        statusLabel.stringValue = message
+    }
+
+    func updateStatus(cursor: CGPoint?) {
+        let doc = model.document
+        infoLabel.stringValue = "\(doc.width) × \(doc.height) px   \(Int((canvas.zoom * 100).rounded()))%"
+        if let p = cursor {
+            statusMessage = nil
+            statusLabel.stringValue = "x \(Int(floor(p.x)))  y \(Int(floor(p.y)))"
+        } else if statusMessage == nil {
+            statusLabel.stringValue = model.tool.title
+        }
+    }
+
+    func selectTool(_ tool: Tool) {
+        model.tool = tool
+        for (t, button) in toolButtons { button.state = t == tool ? .on : .off }
+        rebuildOptionsBar()
+        canvas.toolChanged()
+        statusMessage = nil
+        updateStatus(cursor: nil)
+    }
+
+    func adjustBrushSize(by direction: Int) {
+        let size = model.options.brushSize
+        let step = size < 10 ? 1.0 : (size < 50 ? 5.0 : 10.0)
+        model.options.brushSize = max(1, min(400, size + Double(direction) * step))
+        rebuildOptionsBar()
+        canvas.needsDisplay = true
+    }
+
+    @objc private func toolButtonClicked(_ sender: NSButton) {
+        if let tool = Tool(rawValue: sender.tag) { selectTool(tool) }
+        window?.makeFirstResponder(canvas)
+    }
+
+    @objc private func foregroundWellChanged(_ sender: NSColorWell) {
+        var c = RGBA(nsColor: sender.color)
+        c.a = 255
+        if c != model.foreground { model.foreground = c }
+    }
+
+    @objc private func backgroundWellChanged(_ sender: NSColorWell) {
+        var c = RGBA(nsColor: sender.color)
+        c.a = 255
+        if c != model.background { model.background = c }
+    }
+
+    // MARK: Zoom
+
+    func setZoom(_ newZoom: CGFloat, anchor: CGPoint? = nil) {
+        let clip = scrollView.contentView
+        let old = canvas.zoom
+        let visible = clip.bounds
+        let anchorDoc = anchor ?? CGPoint(x: visible.midX / old, y: visible.midY / old)
+        let offset = CGPoint(x: anchorDoc.x * old - visible.minX, y: anchorDoc.y * old - visible.minY)
+        canvas.setZoom(newZoom)
+        let z = canvas.zoom
+        let target = NSRect(origin: NSPoint(x: anchorDoc.x * z - offset.x, y: anchorDoc.y * z - offset.y), size: clip.bounds.size)
+        clip.scroll(to: clip.constrainBoundsRect(target).origin)
+        scrollView.reflectScrolledClipView(clip)
+        updateStatus(cursor: nil)
+    }
+
+    @objc func zoomIn(_ sender: Any?) { setZoom(canvas.zoom * 1.5) }
+    @objc func zoomOut(_ sender: Any?) { setZoom(canvas.zoom / 1.5) }
+    @objc func zoomActual(_ sender: Any?) { setZoom(1) }
+
+    @objc func zoomToFit(_ sender: Any?) {
+        let available = scrollView.contentSize
+        let doc = model.document
+        guard available.width > 20, available.height > 20 else { return }
+        let fit = min((available.width - 40) / CGFloat(doc.width), (available.height - 40) / CGFloat(doc.height))
+        setZoom(min(fit, 8))
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        if !didInitialFit {
+            didInitialFit = true
+            window?.layoutIfNeeded()
+            let doc = model.document
+            let available = scrollView.contentSize
+            if CGFloat(doc.width) > available.width - 40 || CGFloat(doc.height) > available.height - 40 {
+                zoomToFit(nil)
+            }
+            window?.makeFirstResponder(canvas)
+        }
+    }
+
+    // MARK: Closing and saving
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard model.isDirty else { return true }
+        let alert = NSAlert()
+        alert.messageText = "Do you want to save the changes made to “\(model.title)”?"
+        alert.informativeText = "Your changes will be lost if you don’t save them."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Don’t Save")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn: return save(forceDialog: false)
+        case .alertThirdButtonReturn: return true
+        default: return false
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        onClose?(self)
+    }
+
+    @discardableResult
+    private func save(forceDialog: Bool) -> Bool {
+        var url = model.fileURL
+        if forceDialog || url == nil || url?.pathExtension.lowercased() != DocumentFile.fileExtension {
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [ImageCodec.documentType]
+            panel.nameFieldStringValue = (model.title as NSString).deletingPathExtension + "." + DocumentFile.fileExtension
+            panel.message = "Layered PhotoFun document. Use Export for PNG, JPEG or TIFF."
+            guard panel.runModal() == .OK, let chosen = panel.url else { return false }
+            url = chosen
+        }
+        guard let target = url else { return false }
+        do {
+            try ImageCodec.save(model.document, to: target)
+            model.markSaved(url: target)
+            NSDocumentController.shared.noteNewRecentDocumentURL(target)
+            return true
+        } catch {
+            NSAlert(error: error).runModal()
+            return false
+        }
+    }
+
+    @objc func saveDocument(_ sender: Any?) { save(forceDialog: false) }
+    @objc func saveDocumentAs(_ sender: Any?) { save(forceDialog: true) }
+
+    @objc func exportDocument(_ sender: Any?) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [ExportFormat.png.utType]
+        panel.nameFieldStringValue = (model.title as NSString).deletingPathExtension
+        let popup = ClosurePopUp(items: ExportFormat.allCases.map { $0.title }, selected: 0) { [weak panel] index in
+            if let format = ExportFormat(rawValue: index) { panel?.allowedContentTypes = [format.utType] }
+        }
+        popup.controlSize = .regular
+        let row = NSStackView(views: [makeLabel("Format:", size: NSFont.systemFontSize), popup])
+        row.edgeInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 12)
+        row.frame = NSRect(x: 0, y: 0, width: 260, height: 40)
+        panel.accessoryView = row
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let format = ExportFormat(pathExtension: url.pathExtension) ?? ExportFormat(rawValue: popup.indexOfSelectedItem) ?? .png
+        do {
+            try ImageCodec.export(model.document.flattenedBitmap(), to: url, format: format)
+            showStatusMessage("Exported \(url.lastPathComponent)")
+        } catch {
+            NSAlert(error: error).runModal()
+        }
+    }
+
+    // MARK: Menu validation
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        let doc = model.document
+        switch item.action {
+        case #selector(performUndo(_:)):
+            item.title = model.history.undoName.map { "Undo \($0)" } ?? "Undo"
+            return model.history.canUndo
+        case #selector(performRedo(_:)):
+            item.title = model.history.redoName.map { "Redo \($0)" } ?? "Redo"
+            return model.history.canRedo
+        case #selector(deselect(_:)), #selector(invertSelection(_:)), #selector(featherSelection(_:)),
+             #selector(expandSelection(_:)), #selector(contractSelection(_:)), #selector(cropToSelection(_:)),
+             #selector(strokeSelection(_:)):
+            return doc.effectiveSelection != nil
+        case #selector(deleteLayer(_:)):
+            return doc.layers.count > 1
+        case #selector(mergeDown(_:)), #selector(moveLayerDown(_:)):
+            return doc.activeIndex > 0
+        case #selector(moveLayerUp(_:)):
+            return doc.activeIndex < doc.layers.count - 1
+        case #selector(paste(_:)):
+            return NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil)
+        default:
+            return true
+        }
+    }
+
+    // MARK: Edit
+
+    @objc func performUndo(_ sender: Any?) { canvas.cancelInteraction(); model.undo() }
+    @objc func performRedo(_ sender: Any?) { canvas.cancelInteraction(); model.redo() }
+
+    private func requirePaintableLayer() -> Bool {
+        if model.canPaintOnActiveLayer { return true }
+        NSSound.beep()
+        showStatusMessage(model.document.activeLayer.locked ? "The layer is locked." : "The layer is hidden.")
+        return false
+    }
+
+    @discardableResult
+    private func copyToPasteboard(merged: Bool) -> Bool {
+        guard let copied = model.document.copySelection(merged: merged),
+              let png = ImageCodec.encode(copied.bitmap, format: .png) else {
+            NSSound.beep()
+            return false
+        }
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setData(png, forType: .png)
+        InternalClipboard.changeCount = pasteboard.changeCount
+        InternalClipboard.origin = (copied.x, copied.y)
+        return true
+    }
+
+    @objc func copy(_ sender: Any?) { copyToPasteboard(merged: false) }
+    @objc func copyMerged(_ sender: Any?) { copyToPasteboard(merged: true) }
+
+    @objc func cut(_ sender: Any?) {
+        guard requirePaintableLayer(), copyToPasteboard(merged: false) else { return }
+        model.perform("Cut") { $0.clearSelection() }
+    }
+
+    @objc func paste(_ sender: Any?) {
+        let pasteboard = NSPasteboard.general
+        guard let image = NSImage(pasteboard: pasteboard), let bitmap = ImageCodec.bitmap(from: image) else {
+            NSSound.beep()
+            return
+        }
+        pasteBitmap(bitmap, inPlace: pasteboard.changeCount == InternalClipboard.changeCount)
+    }
+
+    func pasteBitmap(_ bitmap: Bitmap, inPlace: Bool) {
+        let origin = inPlace ? InternalClipboard.origin : nil
+        let doc = model.document
+        // Only reuse the original position if the pixels still land on the canvas.
+        let fits = origin.map { !IntRect(x: $0.x, y: $0.y, width: bitmap.width, height: bitmap.height).intersection(doc.bounds).isEmpty } ?? false
+        model.perform("Paste") { d in
+            d.selection = nil
+            d.paste(bitmap, atX: fits ? origin?.x : nil, y: fits ? origin?.y : nil)
+        }
+    }
+
+    @objc func clearSelection(_ sender: Any?) {
+        guard requirePaintableLayer() else { return }
+        model.perform("Clear") { $0.clearSelection() }
+    }
+
+    private func fill(with color: RGBA, name: String) {
+        guard requirePaintableLayer() else { return }
+        model.perform(name) { d in
+            let selection = d.effectiveSelection
+            d.layers[d.activeIndex].bitmap.fill(color, mask: selection, opacity: 1)
+        }
+    }
+
+    @objc func fillForeground(_ sender: Any?) { fill(with: model.foreground, name: "Fill") }
+    @objc func fillBackground(_ sender: Any?) { fill(with: model.background, name: "Fill") }
+
+    @objc func strokeSelection(_ sender: Any?) {
+        guard requirePaintableLayer(), model.document.effectiveSelection != nil,
+              let input = Prompt.fields(title: "Stroke Selection", fields: [("Width (px):", "3")]),
+              let width = Int(input[0]), width > 0 else { return }
+        strokeSelection(width: width)
+    }
+
+    func strokeSelection(width: Int) {
+        guard let selection = model.document.effectiveSelection else { return }
+        let ring = selection.combined(with: selection.expanded(by: -width), mode: .subtract)
+        let color = model.foreground
+        model.perform("Stroke") { $0.layers[$0.activeIndex].bitmap.fill(color, mask: ring, opacity: 1) }
+    }
+
+    @objc func transformLayer(_ sender: Any?) {
+        guard requirePaintableLayer(),
+              let input = Prompt.fields(title: "Transform", message: "Scales and rotates the layer, or the selected pixels.",
+                                        fields: [("Width (%):", "100"), ("Height (%):", "100"), ("Rotate (°):", "0")]),
+              let sx = Double(input[0]), let sy = Double(input[1]), let angle = Double(input[2]), sx > 0, sy > 0 else { return }
+        transformLayer(scaleX: sx / 100, scaleY: sy / 100, degrees: angle)
+    }
+
+    func transformLayer(scaleX: Double, scaleY: Double, degrees: Double) {
+        model.perform("Transform") { d in
+            let layer = d.layers[d.activeIndex].bitmap
+            let selection = d.effectiveSelection
+            let floating = selection.map { layer.masked(by: $0) } ?? layer
+            guard let box = floating.contentBounds() else { return }
+            let px = Double(box.x) + Double(box.width) / 2, py = Double(box.y) + Double(box.height) / 2
+            let moved = floating.transformed(scaleX: scaleX, scaleY: scaleY, degrees: degrees, pivotX: px, pivotY: py)
+            if let sel = selection {
+                var hole = layer
+                hole.clear(mask: sel)
+                hole.draw(moved, atX: 0, y: 0)
+                d.layers[d.activeIndex].bitmap = hole
+                d.selection = nil
+            } else {
+                d.layers[d.activeIndex].bitmap = moved
+            }
+        }
+    }
+
+    // MARK: Select
+
+    override func selectAll(_ sender: Any?) {
+        model.perform("Select All") { $0.selection = Mask(width: $0.width, height: $0.height, fill: 255) }
+    }
+
+    @objc func deselect(_ sender: Any?) {
+        guard model.document.selection != nil else { return }
+        model.perform("Deselect") { $0.selection = nil }
+    }
+
+    @objc func invertSelection(_ sender: Any?) {
+        model.perform("Inverse") { d in
+            let inverted = (d.selection ?? Mask(width: d.width, height: d.height)).inverted()
+            d.selection = inverted.isEmpty ? nil : inverted
+        }
+    }
+
+    private func modifySelection(_ name: String, prompt: String, defaultValue: String, _ transform: @escaping (Mask, Double) -> Mask) {
+        guard model.document.effectiveSelection != nil,
+              let input = Prompt.fields(title: name, fields: [(prompt, defaultValue)]),
+              let amount = Double(input[0]), amount > 0 else { return }
+        model.perform(name) { d in
+            guard let selection = d.selection else { return }
+            let result = transform(selection, amount)
+            d.selection = result.isEmpty ? nil : result
+        }
+    }
+
+    @objc func featherSelection(_ sender: Any?) {
+        modifySelection("Feather", prompt: "Radius (px):", defaultValue: "5") { $0.feathered(radius: $1) }
+    }
+
+    @objc func expandSelection(_ sender: Any?) {
+        modifySelection("Expand", prompt: "By (px):", defaultValue: "4") { $0.expanded(by: Int($1.rounded())) }
+    }
+
+    @objc func contractSelection(_ sender: Any?) {
+        modifySelection("Contract", prompt: "By (px):", defaultValue: "4") { $0.expanded(by: -Int($1.rounded())) }
+    }
+
+    // MARK: Image
+
+    @objc func imageSize(_ sender: Any?) {
+        let doc = model.document
+        guard let input = Prompt.fields(title: "Image Size", message: "Resamples the whole image. Leave one field empty to keep proportions.",
+                                        fields: [("Width (px):", "\(doc.width)"), ("Height (px):", "\(doc.height)")]) else { return }
+        var w = Int(input[0]), h = Int(input[1])
+        if w == nil, let hv = h { w = Int((Double(hv) * Double(doc.width) / Double(doc.height)).rounded()) }
+        if h == nil, let wv = w { h = Int((Double(wv) * Double(doc.height) / Double(doc.width)).rounded()) }
+        guard let nw = w, let nh = h, nw > 0, nh > 0, nw <= 20000, nh <= 20000 else { NSSound.beep(); return }
+        model.perform("Image Size") { $0.resizeImage(width: nw, height: nh) }
+    }
+
+    @objc func canvasSize(_ sender: Any?) {
+        let doc = model.document
+        let anchors: [(String, CanvasAnchor)] = [
+            ("Center", .center), ("Top Left", .topLeft), ("Top", .top), ("Top Right", .topRight), ("Left", .left),
+            ("Right", .right), ("Bottom Left", .bottomLeft), ("Bottom", .bottom), ("Bottom Right", .bottomRight),
+        ]
+        let popup = NSPopUpButton(frame: NSRect(x: 118, y: 0, width: 180, height: 26), pullsDown: false)
+        popup.addItems(withTitles: anchors.map { $0.0 })
+        let label = makeLabel("Anchor:", size: NSFont.systemFontSize)
+        label.alignment = .right
+        label.frame = NSRect(x: 0, y: 4, width: 110, height: 20)
+        let extra = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
+        extra.addSubview(label)
+        extra.addSubview(popup)
+        guard let input = Prompt.fields(title: "Canvas Size", message: "Changes the canvas without scaling the image.",
+                                        fields: [("Width (px):", "\(doc.width)"), ("Height (px):", "\(doc.height)")], accessory: extra),
+              let nw = Int(input[0]), let nh = Int(input[1]), nw > 0, nh > 0, nw <= 20000, nh <= 20000 else { return }
+        let anchor = anchors[max(0, popup.indexOfSelectedItem)].1
+        model.perform("Canvas Size") { $0.resizeCanvas(width: nw, height: nh, anchor: anchor) }
+    }
+
+    @objc func cropToSelection(_ sender: Any?) {
+        guard let box = model.document.effectiveSelection?.bounds() else { return }
+        model.perform("Crop") { $0.crop(to: box) }
+    }
+
+    @objc func rotateCanvasCW(_ sender: Any?) { model.perform("Rotate 90° CW") { $0.rotate(quarterTurns: 1) } }
+    @objc func rotateCanvasCCW(_ sender: Any?) { model.perform("Rotate 90° CCW") { $0.rotate(quarterTurns: 3) } }
+    @objc func rotateCanvas180(_ sender: Any?) { model.perform("Rotate 180°") { $0.rotate(quarterTurns: 2) } }
+    @objc func flipCanvasHorizontal(_ sender: Any?) { model.perform("Flip Canvas Horizontal") { $0.flipHorizontally() } }
+    @objc func flipCanvasVertical(_ sender: Any?) { model.perform("Flip Canvas Vertical") { $0.flipVertically() } }
+
+    // MARK: Adjustments and filters
+
+    @objc func runAdjustment(_ sender: NSMenuItem) {
+        guard Operations.adjustments.indices.contains(sender.tag) else { return }
+        run(Operations.adjustments[sender.tag], interactive: true)
+    }
+
+    @objc func runFilter(_ sender: NSMenuItem) {
+        guard Operations.filters.indices.contains(sender.tag) else { return }
+        run(Operations.filters[sender.tag], interactive: true)
+    }
+
+    func run(_ operation: LayerOperation, interactive: Bool) {
+        guard requirePaintableLayer() else { return }
+        let original = model.document
+        let model = self.model
+        func preview(_ values: [Double]) {
+            var doc = original
+            doc.modifyActiveLayer { operation.apply(&$0, values) }
+            model.setDocumentLive(doc)
+        }
+        let defaults = operation.params.map { $0.value }
+        if operation.params.isEmpty || !interactive {
+            preview(defaults)
+            model.commit(operation.name)
+            return
+        }
+        let dialog = SliderDialog(params: operation.params) { preview($0) }
+        if let values = dialog.run(title: operation.name) {
+            preview(values)
+            model.commit(operation.name)
+        } else {
+            model.setDocumentLive(original)
+        }
+    }
+
+    // MARK: Layers
+
+    @objc func newLayer(_ sender: Any?) { model.perform("New Layer") { $0.addLayer() } }
+
+    @objc func duplicateLayer(_ sender: Any?) {
+        model.perform("Duplicate Layer") { $0.duplicateLayer(at: $0.activeIndex) }
+    }
+
+    @objc func deleteLayer(_ sender: Any?) {
+        guard model.document.layers.count > 1 else { NSSound.beep(); return }
+        model.perform("Delete Layer") { $0.deleteLayer(at: $0.activeIndex) }
+    }
+
+    @objc func mergeDown(_ sender: Any?) {
+        guard model.document.activeIndex > 0 else { NSSound.beep(); return }
+        model.perform("Merge Down") { $0.mergeDown(at: $0.activeIndex) }
+    }
+
+    @objc func mergeVisible(_ sender: Any?) { model.perform("Merge Visible") { $0.mergeVisibleToNewLayer() } }
+    @objc func flattenImage(_ sender: Any?) { model.perform("Flatten Image") { $0.flatten() } }
+
+    @objc func moveLayerUp(_ sender: Any?) {
+        let i = model.document.activeIndex
+        guard i < model.document.layers.count - 1 else { NSSound.beep(); return }
+        model.perform("Move Layer Up") { $0.moveLayer(from: i, to: i + 1) }
+    }
+
+    @objc func moveLayerDown(_ sender: Any?) {
+        let i = model.document.activeIndex
+        guard i > 0 else { NSSound.beep(); return }
+        model.perform("Move Layer Down") { $0.moveLayer(from: i, to: i - 1) }
+    }
+
+    @objc func flipLayerHorizontal(_ sender: Any?) {
+        guard requirePaintableLayer() else { return }
+        model.perform("Flip Layer Horizontal") { $0.layers[$0.activeIndex].bitmap = $0.layers[$0.activeIndex].bitmap.flippedHorizontally() }
+    }
+
+    @objc func flipLayerVertical(_ sender: Any?) {
+        guard requirePaintableLayer() else { return }
+        model.perform("Flip Layer Vertical") { $0.layers[$0.activeIndex].bitmap = $0.layers[$0.activeIndex].bitmap.flippedVertically() }
+    }
+
+    // MARK: Text
+
+    func promptForText(at point: CGPoint) {
+        guard let input = Prompt.fields(title: "Add Text", fields: [("Text:", ""), ("Size (pt):", "\(Int(model.options.fontSize))")],
+                                        okTitle: "Add"),
+              !input[0].isEmpty else { return }
+        let size = Double(input[1]).map { max(4, min(2000, $0)) } ?? model.options.fontSize
+        model.options.fontSize = size
+        addText(input[0], size: size, at: point)
+    }
+
+    func addText(_ text: String, size: Double, at point: CGPoint) {
+        let doc = model.document
+        guard let bitmap = ImageCodec.renderText(text, fontName: nil, fontSize: CGFloat(size), color: model.foreground,
+                                                 atX: point.x, y: point.y, width: doc.width, height: doc.height) else { return }
+        let name = String(text.prefix(24))
+        model.perform("Text") { d in
+            d.activeIndex = d.layers.count - 1
+            d.addLayer(name: name, bitmap: bitmap)
+        }
+    }
+}
