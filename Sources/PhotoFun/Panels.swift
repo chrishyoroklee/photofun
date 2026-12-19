@@ -148,10 +148,30 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
 
     func numberOfRows(in tableView: NSTableView) -> Int { model.document.layers.count }
 
+    /// A clickable thumbnail; the highlighted one is what the tools paint on.
+    private func thumbnailButton(image: NSImage?, highlighted: Bool, tip: String, onClick: @escaping () -> Void) -> NSButton {
+        let button = ClosureButton(title: "", onClick: onClick)
+        button.isBordered = false
+        button.image = image
+        button.imagePosition = .imageOnly
+        button.imageScaling = .scaleProportionallyUpOrDown
+        button.toolTip = tip
+        button.wantsLayer = true
+        button.layer?.backgroundColor = NSColor(white: 0.9, alpha: 1).cgColor
+        button.layer?.borderColor = (highlighted ? NSColor.controlAccentColor : NSColor.gray).cgColor
+        button.layer?.borderWidth = highlighted ? 2 : 0.5
+        button.translatesAutoresizingMaskIntoConstraints = false
+        button.widthAnchor.constraint(equalToConstant: 40).isActive = true
+        button.heightAnchor.constraint(equalToConstant: 30).isActive = true
+        return button
+    }
+
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let index = layerIndex(forRow: row)
         guard model.document.layers.indices.contains(index) else { return nil }
         let layer = model.document.layers[index]
+        let isActive = index == model.document.activeIndex
+        let editingMask = isActive && model.isEditingMask
         let cell = NSView()
 
         let eye = ClosureButton(checkboxTitle: "", checked: layer.visible) { [weak self] in
@@ -161,35 +181,54 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         }
         eye.toolTip = "Show or hide this layer"
 
-        let thumb = NSImageView()
-        thumb.image = ImageCodec.thumbnail(of: layer.bitmap, maxSide: 64)
-        thumb.imageScaling = .scaleProportionallyUpOrDown
-        thumb.wantsLayer = true
-        thumb.layer?.backgroundColor = NSColor(white: 0.9, alpha: 1).cgColor
-        thumb.layer?.borderColor = NSColor.gray.cgColor
-        thumb.layer?.borderWidth = 0.5
+        let layerImage: NSImage?
+        if layer.isAdjustment {
+            layerImage = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Adjustment layer")
+        } else {
+            layerImage = ImageCodec.thumbnail(of: layer.bitmap, maxSide: 64)
+        }
+        let thumb = thumbnailButton(image: layerImage, highlighted: isActive && !editingMask,
+                                    tip: layer.isAdjustment ? "Adjustment layer" : "Paint on the layer") { [weak self] in
+            self?.model.selectLayer(index, editMask: false)
+        }
+        var views: [NSView] = [eye, thumb]
+        if let mask = layer.mask {
+            let maskThumb = thumbnailButton(image: ImageCodec.thumbnail(of: mask.bitmap, maxSide: 64), highlighted: editingMask,
+                                            tip: "Paint on the layer mask (black hides, white shows)") { [weak self] in
+                self?.model.selectLayer(index, editMask: true)
+            }
+            maskThumb.alphaValue = layer.maskEnabled ? 1 : 0.35
+            views.append(maskThumb)
+        }
 
-        let name = ClosureTextField(text: layer.name + (layer.locked ? "  🔒" : "")) { [weak self] text in
+        let name = ClosureTextField(text: layer.name) { [weak self] text in
             guard let self = self, self.model.document.layers.indices.contains(index) else { return }
-            let cleaned = text.replacingOccurrences(of: "🔒", with: "").trimmingCharacters(in: .whitespaces)
+            let cleaned = text.trimmingCharacters(in: .whitespaces)
             guard !cleaned.isEmpty, cleaned != self.model.document.layers[index].name else { return }
             self.model.perform("Rename Layer") { $0.layers[index].name = cleaned }
         }
+        name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        views.append(name)
 
-        for view in [eye, thumb, name] as [NSView] {
-            view.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(view)
-        }
+        var badges = [String]()
+        if layer.text != nil { badges.append("T") }
+        if !layer.style.isEmpty { badges.append("fx") }
+        if layer.locked { badges.append("🔒") }
+        let badge = makeLabel(badges.joined(separator: " "), size: 10, color: .secondaryLabelColor)
+        badge.setContentHuggingPriority(.required, for: .horizontal)
+        badge.setContentCompressionResistancePriority(.required, for: .horizontal)
+        views.append(badge)
+
+        let rowStack = NSStackView(views: views)
+        rowStack.orientation = .horizontal
+        rowStack.alignment = .centerY
+        rowStack.spacing = 5
+        rowStack.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(rowStack)
         NSLayoutConstraint.activate([
-            eye.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-            eye.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            thumb.leadingAnchor.constraint(equalTo: eye.trailingAnchor, constant: 4),
-            thumb.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
-            thumb.widthAnchor.constraint(equalToConstant: 44),
-            thumb.heightAnchor.constraint(equalToConstant: 32),
-            name.leadingAnchor.constraint(equalTo: thumb.trailingAnchor, constant: 6),
-            name.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-            name.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
+            rowStack.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+            rowStack.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+            rowStack.centerYAnchor.constraint(equalTo: cell.centerYAnchor),
         ])
         return cell
     }

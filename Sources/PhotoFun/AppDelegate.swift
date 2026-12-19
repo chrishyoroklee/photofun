@@ -173,7 +173,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Fill with Background Color", #selector(C.fillBackground(_:)), "\u{8}", [.command]),
             item("Stroke Selection…", #selector(C.strokeSelection(_:))),
             sep(),
-            item("Transform…", #selector(C.transformLayer(_:)), "t"),
+            item("Free Transform", #selector(C.freeTransform(_:)), "t"),
+            item("Transform Numeric…", #selector(C.transformLayer(_:)), "t", [.command, .option]),
         ]))
 
         let adjustments = Operations.adjustments.enumerated().map {
@@ -200,6 +201,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("New Layer", #selector(C.newLayer(_:)), "n", [.command, .shift]),
             item("Duplicate Layer", #selector(C.duplicateLayer(_:)), "j"),
             item("Delete Layer", #selector(C.deleteLayer(_:))),
+            sep(),
+            menu("New Adjustment Layer", Operations.adjustments.enumerated().map {
+                item($0.element.menuTitle, #selector(C.newAdjustmentLayer(_:)), tag: $0.offset)
+            }),
+            item("Edit Adjustment…", #selector(C.editAdjustment(_:))),
+            menu("Layer Mask", [
+                item("Reveal All", #selector(C.addLayerMask(_:))),
+                item("From Selection", #selector(C.addLayerMaskFromSelection(_:))),
+                sep(),
+                item("Paint on Mask", #selector(C.toggleEditMask(_:)), "\\"),
+                item("Disable Mask", #selector(C.toggleLayerMask(_:))),
+                item("Apply Mask", #selector(C.applyLayerMask(_:))),
+                item("Delete Mask", #selector(C.deleteLayerMask(_:))),
+            ]),
+            item("Layer Style…", #selector(C.layerStyle(_:))),
+            item("Edit Text…", #selector(C.editText(_:))),
+            item("Rasterize Layer", #selector(C.rasterizeLayer(_:))),
             sep(),
             item("Move Layer Up", #selector(C.moveLayerUp(_:)), "]"),
             item("Move Layer Down", #selector(C.moveLayerDown(_:)), "["),

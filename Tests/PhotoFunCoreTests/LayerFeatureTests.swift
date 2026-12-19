@@ -381,6 +381,15 @@ final class LayerFeatureTests: XCTestCase {
         }
     }
 
+    func testPSDWithEmbeddedProfile() throws {
+        let doc = Document(width: 5, height: 4, background: red)
+        for profile in [Data([1, 2, 3]), Data([1, 2, 3, 4])] {  // odd lengths are padded
+            let data = PSDFile.encode(doc, iccProfile: profile)
+            XCTAssertEqual(data.count - PSDFile.encode(doc).count, 16)
+            XCTAssertEqual(try PSDFile.decode(data).flattenedBitmap(), doc.flattenedBitmap())
+        }
+    }
+
     func testPSDKeepsEveryBlendMode() throws {
         var doc = Document(width: 2, height: 2, background: .white)
         for mode in BlendMode.allCases {

@@ -394,7 +394,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             let panel = NSSavePanel()
             panel.allowedContentTypes = [ImageCodec.documentType]
             panel.nameFieldStringValue = (model.title as NSString).deletingPathExtension + "." + DocumentFile.fileExtension
-            panel.message = "Layered PhotoFun document. Use Export for PNG, JPEG or TIFF."
+            panel.message = "Layered PhotoFun document. Use Export for PNG, JPEG, TIFF or Photoshop (PSD)."
             guard panel.runModal() == .OK, let chosen = panel.url else { return false }
             url = chosen
         }
@@ -428,7 +428,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         guard panel.runModal() == .OK, let url = panel.url else { return }
         let format = ExportFormat(pathExtension: url.pathExtension) ?? ExportFormat(rawValue: popup.indexOfSelectedItem) ?? .png
         do {
-            try ImageCodec.export(model.document.flattenedBitmap(), to: url, format: format)
+            try ImageCodec.export(model.document, to: url, format: format)
             showStatusMessage("Exported \(url.lastPathComponent)")
         } catch {
             NSAlert(error: error).runModal()
@@ -458,6 +458,25 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             return doc.activeIndex < doc.layers.count - 1
         case #selector(paste(_:)):
             return NSPasteboard.general.canReadObject(forClasses: [NSImage.self], options: nil)
+        case #selector(addLayerMaskFromSelection(_:)):
+            return doc.effectiveSelection != nil
+        case #selector(deleteLayerMask(_:)):
+            return doc.activeLayer.mask != nil
+        case #selector(applyLayerMask(_:)):
+            return doc.activeLayer.mask != nil && !doc.activeLayer.isAdjustment
+        case #selector(toggleLayerMask(_:)):
+            item.title = doc.activeLayer.maskEnabled ? "Disable Mask" : "Enable Mask"
+            return doc.activeLayer.mask != nil
+        case #selector(toggleEditMask(_:)):
+            item.state = model.isEditingMask ? .on : .off
+            return doc.activeLayer.mask != nil
+        case #selector(editAdjustment(_:)):
+            return doc.activeLayer.adjustment.map { !Operations.params(for: $0.kind).isEmpty } ?? false
+        case #selector(editText(_:)):
+            return doc.activeLayer.text != nil
+        case #selector(layerStyle(_:)), #selector(rasterizeLayer(_:)), #selector(freeTransform(_:)),
+             #selector(transformLayer(_:)), #selector(flipLayerHorizontal(_:)), #selector(flipLayerVertical(_:)):
+            return !doc.activeLayer.isAdjustment
         default:
             return true
         }
@@ -471,7 +490,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private func requirePaintableLayer() -> Bool {
         if model.canPaintOnActiveLayer { return true }
         NSSound.beep()
-        showStatusMessage(model.document.activeLayer.locked ? "The layer is locked." : "The layer is hidden.")
+        showStatusMessage(model.paintBlockedReason ?? "")
         return false
     }
 
@@ -520,14 +539,24 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     @objc func clearSelection(_ sender: Any?) {
         guard requirePaintableLayer() else { return }
-        model.perform("Clear") { $0.clearSelection() }
+        if model.isEditingMask {
+            // Clearing a mask hides: fill it with black.
+            model.performOnTarget("Clear") { $0.fill(.black) }
+        } else {
+            model.perform("Clear") { $0.clearSelection() }
+        }
     }
 
     private func fill(with color: RGBA, name: String) {
         guard requirePaintableLayer() else { return }
-        model.perform(name) { d in
-            let selection = d.effectiveSelection
-            d.layers[d.activeIndex].bitmap.fill(color, mask: selection, opacity: 1)
+        let paint = model.paintColor(color)
+        if model.isEditingMask {
+            model.performOnTarget(name) { $0.fill(paint) }
+        } else {
+            model.perform(name) { d in
+                let selection = d.effectiveSelection
+                d.layers[d.activeIndex].bitmap.fill(paint, mask: selection, opacity: 1)
+            }
         }
     }
 
@@ -544,8 +573,8 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     func strokeSelection(width: Int) {
         guard let selection = model.document.effectiveSelection else { return }
         let ring = selection.combined(with: selection.expanded(by: -width), mode: .subtract)
-        let color = model.foreground
-        model.perform("Stroke") { $0.layers[$0.activeIndex].bitmap.fill(color, mask: ring, opacity: 1) }
+        let color = model.paintColor(model.foreground)
+        model.performOnTarget("Stroke") { $0.fill(color, mask: ring, opacity: 1) }
     }
 
     @objc func transformLayer(_ sender: Any?) {
@@ -557,6 +586,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func transformLayer(scaleX: Double, scaleY: Double, degrees: Double) {
+        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
         model.perform("Transform") { d in
             let layer = d.layers[d.activeIndex].bitmap
             let selection = d.effectiveSelection
@@ -678,9 +708,14 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         guard requirePaintableLayer() else { return }
         let original = model.document
         let model = self.model
+        let onMask = model.isEditingMask
         func preview(_ values: [Double]) {
             var doc = original
-            doc.modifyActiveLayer { operation.apply(&$0, values) }
+            if onMask {
+                doc.modifyActiveMask { operation.apply(&$0, values) }
+            } else {
+                doc.modifyActiveLayer { operation.apply(&$0, values) }
+            }
             model.setDocumentLive(doc)
         }
         let defaults = operation.params.map { $0.value }
@@ -733,33 +768,223 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
 
     @objc func flipLayerHorizontal(_ sender: Any?) {
         guard requirePaintableLayer() else { return }
-        model.perform("Flip Layer Horizontal") { $0.layers[$0.activeIndex].bitmap = $0.layers[$0.activeIndex].bitmap.flippedHorizontally() }
+        model.perform("Flip Layer Horizontal") { d in
+            let i = d.activeIndex
+            d.layers[i].bitmap = d.layers[i].bitmap.flippedHorizontally()
+            d.layers[i].mask = d.layers[i].mask?.mapped { $0.flippedHorizontally() }
+        }
     }
 
     @objc func flipLayerVertical(_ sender: Any?) {
         guard requirePaintableLayer() else { return }
-        model.perform("Flip Layer Vertical") { $0.layers[$0.activeIndex].bitmap = $0.layers[$0.activeIndex].bitmap.flippedVertically() }
+        model.perform("Flip Layer Vertical") { d in
+            let i = d.activeIndex
+            d.layers[i].bitmap = d.layers[i].bitmap.flippedVertically()
+            d.layers[i].mask = d.layers[i].mask?.mapped { $0.flippedVertically() }
+        }
+    }
+
+    // MARK: Free transform
+
+    @objc func freeTransform(_ sender: Any?) {
+        if canvas.beginFreeTransform() { window?.makeFirstResponder(canvas) }
+    }
+
+    // MARK: Layer masks
+
+    @objc func addLayerMask(_ sender: Any?) {
+        model.perform("Add Layer Mask") { $0.layers[$0.activeIndex].mask = Mask(width: $0.width, height: $0.height, fill: 255) }
+        model.setEditingMask(true)
+    }
+
+    @objc func addLayerMaskFromSelection(_ sender: Any?) {
+        guard let selection = model.document.effectiveSelection else { NSSound.beep(); return }
+        model.perform("Add Layer Mask") { d in
+            d.layers[d.activeIndex].mask = selection
+            d.layers[d.activeIndex].maskEnabled = true
+            d.selection = nil
+        }
+    }
+
+    @objc func deleteLayerMask(_ sender: Any?) {
+        guard model.document.activeLayer.mask != nil else { NSSound.beep(); return }
+        model.perform("Delete Layer Mask") { $0.layers[$0.activeIndex].mask = nil }
+    }
+
+    /// Bakes the mask into the layer's transparency.
+    @objc func applyLayerMask(_ sender: Any?) {
+        let layer = model.document.activeLayer
+        guard let mask = layer.mask, !layer.isAdjustment else { NSSound.beep(); return }
+        model.perform("Apply Layer Mask") { d in
+            let i = d.activeIndex
+            let text = d.layers[i].text
+            if d.layers[i].maskEnabled { d.layers[i].bitmap = d.layers[i].bitmap.masked(by: mask) }
+            d.layers[i].mask = nil
+            d.layers[i].maskEnabled = true
+            if !layer.maskEnabled { d.layers[i].text = text }
+        }
+    }
+
+    @objc func toggleLayerMask(_ sender: Any?) {
+        guard model.document.activeLayer.mask != nil else { NSSound.beep(); return }
+        let enabled = !model.document.activeLayer.maskEnabled
+        model.perform(enabled ? "Enable Layer Mask" : "Disable Layer Mask") { $0.layers[$0.activeIndex].maskEnabled = enabled }
+    }
+
+    @objc func toggleEditMask(_ sender: Any?) {
+        guard model.document.activeLayer.mask != nil else { NSSound.beep(); return }
+        model.setEditingMask(!model.isEditingMask)
+    }
+
+    // MARK: Adjustment layers
+
+    @objc func newAdjustmentLayer(_ sender: NSMenuItem) {
+        guard Operations.adjustments.indices.contains(sender.tag), let kind = Operations.adjustments[sender.tag].kind else { return }
+        addAdjustmentLayer(kind, interactive: true)
+    }
+
+    func addAdjustmentLayer(_ kind: Adjustment.Kind, values: [Double]? = nil, interactive: Bool) {
+        let params = Operations.params(for: kind)
+        let original = model.document
+        let model = self.model
+        func preview(_ v: [Double]) {
+            var doc = original
+            doc.addAdjustmentLayer(Adjustment(kind: kind, values: v))
+            model.setDocumentLive(doc)
+        }
+        let name = "\(kind.displayName) Layer"
+        if params.isEmpty || !interactive {
+            preview(values ?? params.map { $0.value })
+            model.commit(name)
+            return
+        }
+        let dialog = SliderDialog(params: params) { preview($0) }
+        if let chosen = dialog.run(title: "New \(kind.displayName) Layer") {
+            preview(chosen)
+            model.commit(name)
+        } else {
+            model.setDocumentLive(original)
+        }
+    }
+
+    @objc func editAdjustment(_ sender: Any?) {
+        guard let adjustment = model.document.activeLayer.adjustment else { NSSound.beep(); return }
+        var params = Operations.params(for: adjustment.kind)
+        guard !params.isEmpty else { return }
+        for i in params.indices where i < adjustment.values.count { params[i].value = adjustment.values[i] }
+        let original = model.document
+        let model = self.model
+        func preview(_ v: [Double]) {
+            var doc = original
+            doc.layers[doc.activeIndex].adjustment = Adjustment(kind: adjustment.kind, values: v)
+            model.setDocumentLive(doc)
+        }
+        let dialog = SliderDialog(params: params) { preview($0) }
+        if let chosen = dialog.run(title: adjustment.kind.displayName) {
+            preview(chosen)
+            model.commit("Edit \(adjustment.kind.displayName)")
+        } else {
+            model.setDocumentLive(original)
+        }
+    }
+
+    // MARK: Layer style
+
+    @objc func layerStyle(_ sender: Any?) {
+        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
+        let original = model.document
+        let model = self.model
+        let dialog = LayerStyleDialog(style: original.activeLayer.style, defaultColor: model.foreground) { style in
+            var doc = original
+            doc.layers[doc.activeIndex].style = style
+            model.setDocumentLive(doc)
+        }
+        if let style = dialog.run() {
+            model.setDocumentLive(original)
+            if style != original.activeLayer.style { setLayerStyle(style) }
+        } else {
+            model.setDocumentLive(original)
+        }
+    }
+
+    func setLayerStyle(_ style: LayerStyle) {
+        model.perform("Layer Style") { $0.layers[$0.activeIndex].style = style }
+    }
+
+    @objc func rasterizeLayer(_ sender: Any?) {
+        guard !model.document.activeLayer.isAdjustment else { NSSound.beep(); return }
+        model.perform("Rasterize Layer") { $0.rasterizeLayer(at: $0.activeIndex) }
     }
 
     // MARK: Text
 
-    func promptForText(at point: CGPoint) {
-        guard let input = Prompt.fields(title: "Add Text", fields: [("Text:", ""), ("Size (pt):", "\(Int(model.options.fontSize))")],
-                                        okTitle: "Add"),
+    /// The text tool edits a text layer when you click on one, and otherwise starts a new one.
+    func textToolClicked(at point: CGPoint) {
+        let doc = model.document
+        let x = Int(floor(point.x)), y = Int(floor(point.y))
+        for index in doc.layers.indices.reversed() {
+            let layer = doc.layers[index]
+            guard layer.visible, !layer.locked, let text = layer.text,
+                  let box = layer.bitmap.contentBounds(), box.insetBy(-4).contains(x: x, y: y) else { continue }
+            promptForText(existing: text, layerIndex: index, at: point)
+            return
+        }
+        promptForText(existing: nil, layerIndex: nil, at: point)
+    }
+
+    @objc func editText(_ sender: Any?) {
+        let doc = model.document
+        guard let text = doc.activeLayer.text else { NSSound.beep(); return }
+        promptForText(existing: text, layerIndex: doc.activeIndex, at: CGPoint(x: text.x, y: text.y))
+    }
+
+    private func promptForText(existing: TextContent?, layerIndex: Int?, at point: CGPoint) {
+        let families = ["System"] + NSFontManager.shared.availableFontFamilies
+        let popup = NSPopUpButton(frame: NSRect(x: 118, y: 0, width: 180, height: 26), pullsDown: false)
+        popup.addItems(withTitles: families)
+        if let current = existing?.fontName, let i = families.firstIndex(of: current) { popup.selectItem(at: i) }
+        let label = makeLabel("Font:", size: NSFont.systemFontSize)
+        label.alignment = .right
+        label.frame = NSRect(x: 0, y: 4, width: 110, height: 20)
+        let extra = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 28))
+        extra.addSubview(label)
+        extra.addSubview(popup)
+        let defaultSize = existing?.fontSize ?? model.options.fontSize
+        guard let input = Prompt.fields(title: existing == nil ? "Add Text" : "Edit Text",
+                                        fields: [("Text:", existing?.string ?? ""), ("Size (pt):", "\(Int(defaultSize))")],
+                                        accessory: extra, okTitle: existing == nil ? "Add" : "Update"),
               !input[0].isEmpty else { return }
-        let size = Double(input[1]).map { max(4, min(2000, $0)) } ?? model.options.fontSize
+        let size = Double(input[1]).map { max(4, min(2000, $0)) } ?? defaultSize
         model.options.fontSize = size
-        addText(input[0], size: size, at: point)
+        let family = popup.indexOfSelectedItem > 0 ? families[popup.indexOfSelectedItem] : nil
+        setText(TextContent(string: input[0], fontName: family, fontSize: size, color: existing?.color ?? model.foreground,
+                            x: existing?.x ?? Double(point.x), y: existing?.y ?? Double(point.y)), layerIndex: layerIndex)
+    }
+
+    /// Creates a text layer, or re-renders an existing one when `layerIndex` is given.
+    func setText(_ content: TextContent, layerIndex: Int?) {
+        let doc = model.document
+        guard let bitmap = ImageCodec.renderText(content, width: doc.width, height: doc.height) else { return }
+        let name = String(content.string.prefix(24))
+        if let index = layerIndex, doc.layers.indices.contains(index) {
+            model.perform("Edit Text") { d in
+                // Keep a custom layer name; follow the text if the name was still the automatic one.
+                let automatic = d.layers[index].text.map { String($0.string.prefix(24)) }
+                d.layers[index].bitmap = bitmap
+                d.layers[index].text = content
+                if d.layers[index].name == automatic { d.layers[index].name = name }
+            }
+        } else {
+            model.perform("Text") { d in
+                d.activeIndex = d.layers.count - 1
+                let index = d.addLayer(name: name, bitmap: bitmap)
+                d.layers[index].text = content
+            }
+        }
     }
 
     func addText(_ text: String, size: Double, at point: CGPoint) {
-        let doc = model.document
-        guard let bitmap = ImageCodec.renderText(text, fontName: nil, fontSize: CGFloat(size), color: model.foreground,
-                                                 atX: point.x, y: point.y, width: doc.width, height: doc.height) else { return }
-        let name = String(text.prefix(24))
-        model.perform("Text") { d in
-            d.activeIndex = d.layers.count - 1
-            d.addLayer(name: name, bitmap: bitmap)
-        }
+        setText(TextContent(string: text, fontSize: size, color: model.foreground, x: Double(point.x), y: Double(point.y)),
+                layerIndex: nil)
     }
 }

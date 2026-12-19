@@ -4,7 +4,30 @@ import PhotoFunCore
 /// Headless smoke test: builds the real window and drives every tool and command through the
 /// same code paths the UI uses. Run with `PhotoFun --selftest`; exits non-zero on failure.
 enum SelfTest {
-    static func run(appDelegate: AppDelegate) -> Int32 {
+    /// Saves a JPEG of a view as it would appear on screen (so the UI can be inspected from CI).
+    static func screenshot(_ view: NSView?, name: String, directory: URL?) {
+        guard let view = view, let directory = directory else { return }
+        view.layoutSubtreeIfNeeded()
+        view.displayIfNeeded()
+        guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+        view.cacheDisplay(in: view.bounds, to: rep)
+        var output = rep
+        // Keep the file small: one pixel per point is plenty.
+        let width = Int(view.bounds.width), height = Int(view.bounds.height)
+        if rep.pixelsWide > width, let cg = rep.cgImage,
+           let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                               space: ImageCodec.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+            ctx.interpolationQuality = .high
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            if let scaled = ctx.makeImage() { output = NSBitmapImageRep(cgImage: scaled) }
+        }
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let data = output.representation(using: .jpeg, properties: [.compressionFactor: 0.5]) {
+            try? data.write(to: directory.appendingPathComponent(name + ".jpg"))
+        }
+    }
+
+    static func run(appDelegate: AppDelegate, screenshotDirectory: URL? = nil) -> Int32 {
         var failures = 0
         func check(_ condition: Bool, _ what: String) {
             if condition {
@@ -248,7 +271,232 @@ enum SelfTest {
         controller.window?.close()
         check(appDelegate.controllers.isEmpty, "closing the window releases the document")
 
+        failures += Int(runLayerFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
+
         print(failures == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED (\(failures) failures)")
         return failures == 0 ? 0 : 1
+    }
+
+    /// Masks, adjustment layers, effects, editable text, free transform and PSD, on a second document.
+    static func runLayerFeatures(appDelegate: AppDelegate, screenshotDirectory: URL?) -> Int32 {
+        var failures: Int32 = 0
+        func check(_ condition: Bool, _ what: String) {
+            if condition {
+                print("ok    \(what)")
+            } else {
+                failures += 1
+                print("FAIL  \(what)")
+            }
+        }
+        let red = RGBA(r: 255, g: 0, b: 0), blue = RGBA(r: 0, g: 0, b: 255)
+        let controller = appDelegate.show(Document(width: 640, height: 420), title: "Features", url: nil)
+        let model = controller.model, canvas = controller.canvas
+        model.history.limit = 1000
+        controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1100, height: 740), display: true)
+        controller.window?.layoutIfNeeded()
+        controller.zoomActual(nil)
+
+        func drag(_ tool: Tool, from a: CGPoint, to b: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+            controller.selectTool(tool)
+            canvas.toolDown(at: a, modifiers: modifiers)
+            for i in 1...8 {
+                let t = CGFloat(i) / 8
+                canvas.toolDragged(to: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), modifiers: modifiers)
+            }
+            canvas.toolUp(at: b, modifiers: modifiers)
+        }
+        func pixel(_ x: Int, _ y: Int) -> RGBA { model.composite[x, y] }
+        func difference(_ a: Bitmap, _ b: Bitmap) -> Int {
+            guard a.data.count == b.data.count else { return 255 }
+            var worst = 0
+            for i in 0..<a.data.count { worst = max(worst, abs(Int(a.data[i]) - Int(b.data[i]))) }
+            return worst
+        }
+
+        // Background gradient and a shape on its own layer.
+        model.foreground = blue
+        model.background = .white
+        drag(.gradient, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 640, y: 0))
+        controller.newLayer(nil)
+        model.foreground = red
+        drag(.shapeEllipse, from: CGPoint(x: 200, y: 110), to: CGPoint(x: 440, y: 310))
+        check(pixel(320, 210) == red, "shape layer is set up")
+        let plainBackground = pixel(410, 286)
+
+        // Layer effects.
+        var style = LayerStyle()
+        style.dropShadow = DropShadow()
+        var stroke = StrokeStyle()
+        stroke.color = .white
+        stroke.size = 4
+        style.stroke = stroke
+        controller.setLayerStyle(style)
+        check(Int(pixel(410, 286).r) < Int(plainBackground.r) - 20, "drop shadow darkens the background beside the shape")
+        check(pixel(442, 210).r > 240 && pixel(442, 210).g > 240, "stroke effect outlines the shape")
+        check(model.document.activeLayer.bitmap[442, 210].a == 0, "effects leave the layer's pixels alone")
+        check(model.history.entries.last?.name == "Layer Style", "layer style is an undo step")
+
+        // Layer mask, painted with the ordinary brush.
+        controller.addLayerMask(nil)
+        check(model.isEditingMask && model.document.activeLayer.mask != nil, "adding a mask switches painting to the mask")
+        model.foreground = .black
+        model.options.brushSize = 60
+        model.options.hardness = 1
+        model.options.opacity = 1
+        drag(.brush, from: CGPoint(x: 330, y: 210), to: CGPoint(x: 450, y: 210))
+        check(model.document.activeLayer.mask?[400, 210] == 0, "black paint lands on the mask")
+        check(model.document.activeLayer.bitmap[400, 210] == red, "the layer's pixels are untouched")
+        check(pixel(400, 210).b == 255 && pixel(400, 210).r < 250, "masked area shows the background")
+        controller.toggleLayerMask(nil)
+        check(pixel(400, 210) == red, "disabling the mask brings the pixels back")
+        controller.toggleLayerMask(nil)
+        model.foreground = .white
+        drag(.brush, from: CGPoint(x: 330, y: 150), to: CGPoint(x: 340, y: 150))
+        check(model.document.activeLayer.mask?[335, 150] == 255, "white paint keeps the mask open")
+        model.setEditingMask(false)
+        check(!model.isEditingMask, "painting switches back to the layer")
+
+        // Adjustment layer.
+        let historyBefore = model.history.entries.count
+        controller.addAdjustmentLayer(.hueSaturation, values: [120, 0, 0], interactive: false)
+        check(model.document.activeLayer.isAdjustment && model.document.layers.count == 3, "adjustment layer is added above")
+        check(pixel(260, 210).g > 200 && pixel(260, 210).r < 60, "hue adjustment recolours the layers below")
+        check(model.document.layers[1].bitmap[260, 210] == red, "adjustment is non-destructive")
+        check(!model.canPaintOnActiveLayer, "adjustment layers cannot be painted on directly")
+        drag(.brush, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 60, y: 20))
+        check(model.history.entries.count == historyBefore + 1, "a blocked stroke records nothing")
+        drag(.marqueeRect, from: CGPoint(x: 0, y: 0), to: CGPoint(x: 320, y: 420))
+        controller.addLayerMaskFromSelection(nil)
+        check(model.document.selection == nil && model.document.activeLayer.mask?[100, 100] == 255, "mask from selection")
+        check(pixel(380, 150) == red && pixel(260, 210).g > 200, "the adjustment only applies inside its mask")
+
+        // Editable text.
+        model.foreground = .black
+        controller.addText("PhotoFun", size: 48, at: CGPoint(x: 40, y: 330))
+        let textIndex = model.document.activeIndex
+        let firstRender = model.document.activeLayer.bitmap
+        check(model.document.activeLayer.text?.string == "PhotoFun", "text layer remembers its text")
+        if var content = model.document.activeLayer.text {
+            content.string = "Edited text"
+            content.fontSize = 40
+            controller.setText(content, layerIndex: textIndex)
+        }
+        check(model.document.layers.count == 4 && model.document.activeLayer.text?.string == "Edited text", "text is re-edited in place")
+        check(model.document.activeLayer.name == "Edited text", "automatic layer name follows the text")
+        check(model.document.activeLayer.bitmap != firstRender && model.document.activeLayer.bitmap.contentBounds() != nil, "edited text is re-rendered")
+
+        // Move off the canvas and back without losing pixels.
+        let beforeMove = model.document.activeLayer
+        drag(.move, from: CGPoint(x: 100, y: 350), to: CGPoint(x: 800, y: 350))
+        check(model.document.activeLayer.bitmap.contentBounds() == nil && model.document.activeLayer.offCanvas != nil,
+              "moving a layer off the canvas keeps its pixels")
+        check(model.document.activeLayer.text?.x == (beforeMove.text?.x ?? 0) + 700, "moved text stays editable")
+        drag(.move, from: CGPoint(x: 300, y: 100), to: CGPoint(x: -400, y: 100))
+        check(model.document.activeLayer.bitmap == beforeMove.bitmap, "moving it back restores every pixel")
+
+        drag(.marqueeEllipse, from: CGPoint(x: 470, y: 40), to: CGPoint(x: 610, y: 150))
+        controller.selectTool(.brush)
+        controller.window?.displayIfNeeded()
+        screenshot(controller.window?.contentView, name: "shot1", directory: screenshotDirectory)
+        controller.deselect(nil)
+
+        // Free transform with handles.
+        model.selectLayer(1, editMask: false)
+        let startBox = model.document.activeLayer.bitmap.contentBounds() ?? .zero
+        check(canvas.beginFreeTransform() && canvas.isTransforming, "free transform starts")
+        if let corner = canvas.transformHandlePoint(1, 1) {
+            check(abs(corner.x - 440) < 1 && abs(corner.y - 310) < 1, "handles sit on the content bounds")
+            canvas.toolDown(at: corner)
+            canvas.toolDragged(to: CGPoint(x: corner.x + 40, y: corner.y + 30))
+            canvas.toolUp(at: CGPoint(x: corner.x + 40, y: corner.y + 30))
+        }
+        let scaledBox = model.document.activeLayer.bitmap.contentBounds() ?? .zero
+        check(abs(scaledBox.width - (startBox.width + 40)) <= 2 && abs(scaledBox.height - (startBox.height + 30)) <= 2,
+              "dragging a corner handle scales (\(startBox.width)×\(startBox.height) → \(scaledBox.width)×\(scaledBox.height))")
+        check(abs(scaledBox.x - startBox.x) <= 1 && abs(scaledBox.y - startBox.y) <= 1, "the opposite corner stays put")
+        controller.window?.displayIfNeeded()
+        screenshot(controller.window?.contentView, name: "shot2", directory: screenshotDirectory)
+        canvas.commitFreeTransform()
+        check(!canvas.isTransforming && model.history.entries.last?.name == "Free Transform", "Return applies the transform as one undo step")
+        check(model.document.activeLayer.mask != nil && !model.document.activeLayer.style.isEmpty, "mask and effects survive a transform")
+
+        let afterScale = model.document
+        _ = canvas.beginFreeTransform()
+        let inside = CGPoint(x: 300, y: 200)
+        canvas.toolDown(at: inside)
+        canvas.toolDragged(to: CGPoint(x: 350, y: 240))
+        canvas.toolUp(at: CGPoint(x: 350, y: 240))
+        check(model.document.activeLayer.bitmap != afterScale.activeLayer.bitmap, "dragging inside moves the content")
+        canvas.cancelFreeTransform()
+        check(model.document == afterScale, "Esc cancels a transform completely")
+
+        _ = canvas.beginFreeTransform()
+        let centre = CGPoint(x: CGFloat(scaledBox.x) + CGFloat(scaledBox.width) / 2, y: CGFloat(scaledBox.y) + CGFloat(scaledBox.height) / 2)
+        canvas.toolDown(at: CGPoint(x: centre.x + 600, y: centre.y))
+        canvas.toolDragged(to: CGPoint(x: centre.x, y: centre.y + 600))
+        canvas.toolUp(at: CGPoint(x: centre.x, y: centre.y + 600))
+        let rotatedBox = model.document.activeLayer.bitmap.contentBounds() ?? .zero
+        check(abs(rotatedBox.width - scaledBox.height) <= 3 && abs(rotatedBox.height - scaledBox.width) <= 3,
+              "dragging outside rotates (90° swaps width and height)")
+        controller.newLayer(nil)  // any other command applies the pending transform first
+        check(!canvas.isTransforming && model.history.entries.contains { $0.name == "Free Transform" }, "other commands apply a pending transform")
+        controller.performUndo(nil)
+        controller.performUndo(nil)
+        check(model.document == afterScale, "undo steps back through the transform")
+
+        // Rasterise and the remaining mask commands.
+        let look = model.document.flattenedBitmap()
+        controller.rasterizeLayer(nil)
+        check(model.document.activeLayer.mask == nil && model.document.activeLayer.style.isEmpty, "rasterize bakes mask and effects")
+        check(difference(model.document.flattenedBitmap(), look) <= 2, "rasterizing does not change the picture")
+        controller.performUndo(nil)
+        controller.applyLayerMask(nil)
+        check(model.document.activeLayer.mask == nil && model.document.activeLayer.bitmap[400, 210].a == 0, "apply mask bakes it into transparency")
+        controller.performUndo(nil)
+
+        // Files: native format keeps everything; PSD keeps the picture and is readable by Image I/O.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("photofun-features-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let flat = model.document.flattenedBitmap()
+        do {
+            let native = dir.appendingPathComponent("features.pfun")
+            try ImageCodec.save(model.document, to: native)
+            let loaded = try ImageCodec.loadDocument(from: native)
+            check(loaded.layers.count == 4 && loaded.flattenedBitmap() == flat, "native format keeps masks, effects, adjustments and text")
+            check(loaded.layers[3].text?.string == "Edited text" && loaded.layers[2].isAdjustment && !loaded.layers[1].style.isEmpty,
+                  "native format keeps the layers editable")
+
+            let psd = dir.appendingPathComponent("features.psd")
+            try ImageCodec.export(model.document, to: psd, format: .psd)
+            let reopened = try ImageCodec.loadDocument(from: psd)
+            check(reopened.layers.count == 2, "PSD export writes layers (\(reopened.layers.map { $0.name }))")
+            let psdDifference = difference(reopened.flattenedBitmap(), flat)
+            check(psdDifference <= 3, "PSD round trip reproduces the picture (max difference \(psdDifference))")
+            if let viaImageIO = ImageCodec.loadImage(from: psd) {
+                let d = difference(viaImageIO, flat)
+                check(d <= 3, "Apple's Image I/O reads the exported PSD identically (max difference \(d))")
+            } else {
+                check(false, "Apple's Image I/O can open the exported PSD")
+            }
+        } catch {
+            check(false, "file round trips threw \(error)")
+        }
+
+        // The layer style editor's controls, rendered offscreen for inspection.
+        let dialog = LayerStyleDialog(style: model.document.layers[1].style, defaultColor: red) { _ in }
+        let dialogView = dialog.makeView()
+        let host = NSWindow(contentRect: NSRect(x: 0, y: 0, width: dialogView.frame.width + 40, height: dialogView.frame.height + 40),
+                            styleMask: [.titled], backing: .buffered, defer: false)
+        host.isReleasedWhenClosed = false
+        dialogView.setFrameOrigin(NSPoint(x: 20, y: 20))
+        host.contentView?.addSubview(dialogView)
+        host.orderFront(nil)
+        check(dialog.style == model.document.layers[1].style, "style editor round-trips the layer's style")
+        screenshot(host.contentView, name: "shot3", directory: screenshotDirectory)
+        host.close()
+
+        controller.window?.close()
+        return failures
     }
 }

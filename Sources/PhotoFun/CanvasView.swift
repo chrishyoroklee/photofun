@@ -36,12 +36,16 @@ final class CanvasView: NSView {
     private var cloneOffset: (dx: Int, dy: Int)?
     private var hoverPoint: CGPoint?
 
+    private var transform: TransformSession?
+    private var transformDrag: TransformDrag?
+
     private var antsPhase: CGFloat = 0
     private var antsTimer: Timer?
 
     init(model: EditorModel) {
         self.model = model
         super.init(frame: .zero)
+        model.beforeExternalChange = { [weak self] in self?.commitFreeTransform() }
         updateFrameSize()
     }
 
@@ -93,6 +97,7 @@ final class CanvasView: NSView {
     }
 
     func toolChanged() {
+        commitFreeTransform()
         if model.tool != .crop { pendingCrop = nil }
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
@@ -157,6 +162,7 @@ final class CanvasView: NSView {
 
         drawSelectionOutline(ctx)
         drawInteractionOverlay(ctx)
+        drawTransformOverlay(ctx)
     }
 
     private func strokeOverlayPath(_ ctx: CGContext, _ path: CGPath, dashed: Bool = true) {
@@ -222,7 +228,7 @@ final class CanvasView: NSView {
             break
         }
 
-        if model.tool.usesBrush, let p = hoverPoint {
+        if model.tool.usesBrush, transform == nil, let p = hoverPoint {
             let d = CGFloat(model.tool == .pencil ? max(1, model.options.brushSize) : model.options.brushSize) * zoom
             let r = CGRect(x: p.x * zoom - d / 2, y: p.y * zoom - d / 2, width: d, height: d)
             strokeOverlayPath(ctx, CGPath(ellipseIn: r, transform: nil), dashed: false)
@@ -334,11 +340,12 @@ final class CanvasView: NSView {
     private func requirePaintableLayer() -> Bool {
         if model.canPaintOnActiveLayer { return true }
         NSSound.beep()
-        controller?.showStatusMessage(model.document.activeLayer.locked ? "The layer is locked." : "The layer is hidden.")
+        controller?.showStatusMessage(model.paintBlockedReason ?? "")
         return false
     }
 
     func toolDown(at p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+        if transform != nil { transformDown(at: p); return }
         let doc = model.document
         switch model.tool {
         case .brush, .pencil, .eraser, .clone:
@@ -355,9 +362,10 @@ final class CanvasView: NSView {
             var settings = BrushSettings(size: o.brushSize, hardness: o.hardness, opacity: o.opacity)
             switch model.tool {
             case .eraser:
-                kind = .erase
+                // A mask has no transparency: erasing paints the background colour instead.
+                kind = model.isEditingMask ? .paint(model.paintColor(model.background)) : .erase
             case .pencil:
-                kind = .paint(model.foreground)
+                kind = .paint(model.paintColor(model.foreground))
                 settings.hardness = 1
                 settings.antialiased = false
             case .clone:
@@ -372,9 +380,9 @@ final class CanvasView: NSView {
                 }
                 kind = .clone(dx: cloneOffset!.dx, dy: cloneOffset!.dy)
             default:
-                kind = .paint(model.foreground)
+                kind = .paint(model.paintColor(model.foreground))
             }
-            var session = StrokeSession(base: doc.activeLayer.bitmap, settings: settings, kind: kind)
+            var session = StrokeSession(base: model.targetBitmap(), settings: settings, kind: kind)
             let dirty = session.begin(x: Double(p.x), y: Double(p.y))
             stroke = session
             applyStroke(dirty)
@@ -396,19 +404,17 @@ final class CanvasView: NSView {
         case .wand:
             let x = Int(floor(p.x)), y = Int(floor(p.y))
             guard doc.bounds.contains(x: x, y: y) else { return }
-            let source = model.options.sampleAllLayers ? model.composite : doc.activeLayer.bitmap
+            let source = model.options.sampleAllLayers ? model.composite : model.targetBitmap()
             let mask = source.floodMask(x: x, y: y, tolerance: Int(model.options.tolerance), contiguous: model.options.contiguous)
             applySelection(mask, mode: selectionMode(for: modifiers), name: "Magic Wand")
 
         case .bucket:
             let x = Int(floor(p.x)), y = Int(floor(p.y))
             guard doc.bounds.contains(x: x, y: y), requirePaintableLayer() else { return }
-            let source = model.options.sampleAllLayers ? model.composite : doc.activeLayer.bitmap
+            let source = model.options.sampleAllLayers ? model.composite : model.targetBitmap()
             let mask = source.floodMask(x: x, y: y, tolerance: Int(model.options.tolerance), contiguous: model.options.contiguous)
-            let color = model.foreground, opacity = model.options.opacity
-            model.perform("Paint Bucket") { d in
-                d.modifyActiveLayer { $0.fill(color, mask: mask, opacity: opacity) }
-            }
+            let color = model.paintColor(model.foreground), opacity = model.options.opacity
+            model.performOnTarget("Paint Bucket") { $0.fill(color, mask: mask, opacity: opacity) }
 
         case .eyedropper:
             pickColor(at: p, background: modifiers.contains(.option))
@@ -434,6 +440,7 @@ final class CanvasView: NSView {
     }
 
     func toolDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+        if transform != nil { transformDragged(to: p, modifiers: modifiers); return }
         switch model.tool {
         case .brush, .pencil, .eraser, .clone:
             guard stroke != nil else { return }
@@ -462,7 +469,8 @@ final class CanvasView: NSView {
                 doc.layers[doc.activeIndex].bitmap = hole
                 doc.selection = origin.selection?.translated(dx: dx, dy: dy)
             } else {
-                doc.layers[doc.activeIndex].bitmap = origin.activeLayer.bitmap.translated(dx: dx, dy: dy)
+                // Whole-layer moves keep pixels that leave the canvas, plus the mask and text position.
+                doc.layers[doc.activeIndex] = origin.activeLayer.repositioned(dx: dx, dy: dy)
             }
             moveDidChange = dx != 0 || dy != 0
             model.setDocumentLive(doc)
@@ -473,6 +481,7 @@ final class CanvasView: NSView {
     }
 
     func toolUp(at p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+        if transform != nil { transformDrag = nil; return }
         let doc = model.document
         let w = doc.width, h = doc.height
         defer {
@@ -508,14 +517,13 @@ final class CanvasView: NSView {
 
         case .gradient:
             guard let a = dragStart, let b = dragCurrent, hypot(a.x - b.x, a.y - b.y) >= 1 else { return }
-            let from = model.foreground
-            let to = model.options.gradientToTransparent ? RGBA(r: from.r, g: from.g, b: from.b, a: 0) : model.background
+            let from = model.paintColor(model.foreground)
+            let to = model.options.gradientToTransparent ? RGBA(r: from.r, g: from.g, b: from.b, a: 0)
+                : model.paintColor(model.background)
             let shape = model.options.gradientShape, opacity = model.options.opacity
-            model.perform("Gradient") { d in
-                d.modifyActiveLayer {
-                    $0.drawGradient(from: from, to: to, x0: Double(a.x), y0: Double(a.y), x1: Double(b.x), y1: Double(b.y),
-                                    shape: shape, opacity: opacity)
-                }
+            model.performOnTarget("Gradient") {
+                $0.drawGradient(from: from, to: to, x0: Double(a.x), y0: Double(a.y), x1: Double(b.x), y1: Double(b.y),
+                                shape: shape, opacity: opacity)
             }
 
         case .shapeRect, .shapeEllipse, .shapeLine:
@@ -523,10 +531,8 @@ final class CanvasView: NSView {
             let kind: ShapeKind = model.tool == .shapeRect ? .rectangle : (model.tool == .shapeEllipse ? .ellipse : .line)
             let mask = Mask.shape(kind, width: w, height: h, x0: Double(a.x), y0: Double(a.y), x1: Double(b.x), y1: Double(b.y),
                                   filled: model.options.shapeFilled, strokeWidth: model.options.strokeWidth)
-            let color = model.foreground, opacity = model.options.opacity
-            model.perform(model.tool.title) { d in
-                d.modifyActiveLayer { $0.fill(color, mask: mask, opacity: opacity) }
-            }
+            let color = model.paintColor(model.foreground), opacity = model.options.opacity
+            model.performOnTarget(model.tool.title) { $0.fill(color, mask: mask, opacity: opacity) }
 
         case .crop:
             guard let a = dragStart, let b = dragCurrent else { return }
@@ -543,7 +549,7 @@ final class CanvasView: NSView {
             moveDidChange = false
 
         case .text:
-            controller?.promptForText(at: p)
+            controller?.textToolClicked(at: p)
 
         case .zoom:
             controller?.setZoom(zoom * (modifiers.contains(.option) ? 0.5 : 2), anchor: p)
@@ -607,6 +613,7 @@ final class CanvasView: NSView {
     }
 
     func cancelInteraction() {
+        cancelFreeTransform()
         pendingCrop = nil
         dragStart = nil
         dragCurrent = nil
@@ -620,6 +627,7 @@ final class CanvasView: NSView {
         let flags = event.modifierFlags.intersection([.command, .control, .option])
         switch event.keyCode {
         case 36, 76:  // return, enter
+            if transform != nil { commitFreeTransform(); return }
             if pendingCrop != nil { commitPendingCrop(); return }
         case 53:  // escape
             cancelInteraction()
@@ -645,6 +653,200 @@ final class CanvasView: NSView {
                 super.keyDown(with: event)
             }
         }
+    }
+
+    // MARK: Free transform
+
+    /// An in-progress free transform of the active layer (or of the selected pixels).
+    private struct TransformSession {
+        let origin: Document
+        let floating: Bitmap
+        /// The layer with the selected pixels lifted out; nil when the whole layer is transformed.
+        let hole: Bitmap?
+        let mask: Mask?
+        /// Bounds of the content before the transform, in document coordinates.
+        let box: CGRect
+        var scaleX: CGFloat = 1
+        var scaleY: CGFloat = 1
+        var degrees: CGFloat = 0
+        var offset = CGPoint.zero
+
+        var center: CGPoint { CGPoint(x: box.midX + offset.x, y: box.midY + offset.y) }
+        var halfWidth: CGFloat { box.width * scaleX / 2 }
+        var halfHeight: CGFloat { box.height * scaleY / 2 }
+
+        /// Box-local coordinates (unrotated, centred) to document coordinates.
+        func toDocument(_ local: CGPoint) -> CGPoint {
+            let r = degrees * .pi / 180
+            return CGPoint(x: center.x + local.x * cos(r) - local.y * sin(r), y: center.y + local.x * sin(r) + local.y * cos(r))
+        }
+
+        func toLocal(_ p: CGPoint) -> CGPoint {
+            let r = degrees * .pi / 180
+            let dx = p.x - center.x, dy = p.y - center.y
+            return CGPoint(x: dx * cos(r) + dy * sin(r), y: -dx * sin(r) + dy * cos(r))
+        }
+
+        /// Position of a handle; hx and hy are -1, 0 or 1.
+        func handle(_ hx: Int, _ hy: Int) -> CGPoint {
+            toDocument(CGPoint(x: CGFloat(hx) * halfWidth, y: CGFloat(hy) * halfHeight))
+        }
+    }
+
+    private enum TransformDragKind {
+        case move, rotate
+        case handle(hx: Int, hy: Int)
+    }
+
+    private struct TransformDrag {
+        let kind: TransformDragKind
+        let start: CGPoint
+        let initial: TransformSession
+    }
+
+    private static let handleOffsets: [(Int, Int)] = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)]
+
+    var isTransforming: Bool { transform != nil }
+
+    /// Starts an on-canvas transform with handles. Return applies it, Esc cancels.
+    @discardableResult
+    func beginFreeTransform() -> Bool {
+        guard transform == nil else { return true }
+        let doc = model.document
+        let layer = doc.activeLayer
+        guard !layer.isAdjustment, model.canPaintOnActiveLayer else {
+            NSSound.beep()
+            controller?.showStatusMessage(model.paintBlockedReason ?? "This layer has no pixels to transform.")
+            return false
+        }
+        var floating = layer.bitmap
+        var hole: Bitmap?
+        if let selection = doc.effectiveSelection {
+            floating = layer.bitmap.masked(by: selection)
+            var rest = layer.bitmap
+            rest.clear(mask: selection)
+            hole = rest
+        }
+        guard let box = floating.contentBounds() else {
+            NSSound.beep()
+            controller?.showStatusMessage("There is nothing to transform.")
+            return false
+        }
+        pendingCrop = nil
+        transform = TransformSession(origin: doc, floating: floating, hole: hole, mask: hole == nil ? layer.mask : nil, box: box.cgRect)
+        controller?.showStatusMessage("Drag handles to scale, outside to rotate, inside to move. Return applies, Esc cancels.")
+        needsDisplay = true
+        return true
+    }
+
+    /// Document position of a transform handle (hx, hy in -1...1), for hit-testing and tests.
+    func transformHandlePoint(_ hx: Int, _ hy: Int) -> CGPoint? { transform?.handle(hx, hy) }
+
+    private func transformDown(at p: CGPoint) {
+        guard let t = transform else { return }
+        let reach = 8 / zoom
+        for (hx, hy) in CanvasView.handleOffsets {
+            let h = t.handle(hx, hy)
+            if hypot(h.x - p.x, h.y - p.y) <= reach {
+                transformDrag = TransformDrag(kind: .handle(hx: hx, hy: hy), start: p, initial: t)
+                return
+            }
+        }
+        let local = t.toLocal(p)
+        let inside = abs(local.x) <= t.halfWidth && abs(local.y) <= t.halfHeight
+        transformDrag = TransformDrag(kind: inside ? .move : .rotate, start: p, initial: t)
+    }
+
+    private func transformDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags) {
+        guard var t = transform, let drag = transformDrag else { return }
+        let initial = drag.initial
+        switch drag.kind {
+        case .move:
+            t.offset = CGPoint(x: initial.offset.x + (p.x - drag.start.x).rounded(), y: initial.offset.y + (p.y - drag.start.y).rounded())
+        case .rotate:
+            let c = initial.center
+            let delta = atan2(p.y - c.y, p.x - c.x) - atan2(drag.start.y - c.y, drag.start.x - c.x)
+            var degrees = initial.degrees + delta * 180 / .pi
+            if modifiers.contains(.shift) { degrees = (degrees / 15).rounded() * 15 }
+            t.degrees = degrees
+        case .handle(let hx, let hy):
+            // The opposite edge (or corner) stays where it is; the dragged one follows the pointer.
+            let local = initial.toLocal(p)
+            var newHalfW = initial.halfWidth, newHalfH = initial.halfHeight
+            if hx != 0 { newHalfW = max(0.5, (CGFloat(hx) * local.x + initial.halfWidth) / 2) }
+            if hy != 0 { newHalfH = max(0.5, (CGFloat(hy) * local.y + initial.halfHeight) / 2) }
+            if modifiers.contains(.shift), hx != 0, hy != 0 {
+                let factor = max(newHalfW / initial.halfWidth, newHalfH / initial.halfHeight)
+                newHalfW = initial.halfWidth * factor
+                newHalfH = initial.halfHeight * factor
+            }
+            let shift = CGPoint(x: CGFloat(hx) * (newHalfW - initial.halfWidth), y: CGFloat(hy) * (newHalfH - initial.halfHeight))
+            let newCenter = initial.toDocument(shift)
+            t.scaleX = newHalfW * 2 / initial.box.width
+            t.scaleY = newHalfH * 2 / initial.box.height
+            t.offset = CGPoint(x: newCenter.x - initial.box.midX, y: newCenter.y - initial.box.midY)
+        }
+        transform = t
+        applyTransformPreview()
+    }
+
+    private func applyTransformPreview() {
+        guard let t = transform else { return }
+        var doc = t.origin
+        let index = doc.activeIndex
+        func apply(_ bitmap: Bitmap) -> Bitmap {
+            bitmap.transformed(scaleX: Double(t.scaleX), scaleY: Double(t.scaleY), degrees: Double(t.degrees),
+                               pivotX: Double(t.box.midX), pivotY: Double(t.box.midY),
+                               offsetX: Double(t.offset.x), offsetY: Double(t.offset.y))
+        }
+        let moved = apply(t.floating)
+        if var rest = t.hole {
+            rest.draw(moved, atX: 0, y: 0)
+            doc.layers[index].bitmap = rest
+            doc.selection = nil
+        } else {
+            doc.layers[index].bitmap = moved
+            if let mask = t.mask { doc.layers[index].mask = mask.mapped(apply) }
+        }
+        model.setDocumentLive(doc)
+    }
+
+    func commitFreeTransform() {
+        guard let t = transform else { return }
+        transform = nil
+        transformDrag = nil
+        if t.scaleX != 1 || t.scaleY != 1 || t.degrees != 0 || t.offset != .zero {
+            model.commit("Free Transform")
+        }
+        needsDisplay = true
+    }
+
+    func cancelFreeTransform() {
+        guard let t = transform else { return }
+        transform = nil
+        transformDrag = nil
+        model.setDocumentLive(t.origin)
+        needsDisplay = true
+    }
+
+    private func drawTransformOverlay(_ ctx: CGContext) {
+        guard let t = transform else { return }
+        func view(_ p: CGPoint) -> CGPoint { CGPoint(x: p.x * zoom, y: p.y * zoom) }
+        let outline = CGMutablePath()
+        outline.addLines(between: [t.handle(-1, -1), t.handle(1, -1), t.handle(1, 1), t.handle(-1, 1)].map(view))
+        outline.closeSubpath()
+        strokeOverlayPath(ctx, outline, dashed: false)
+        ctx.saveGState()
+        ctx.setLineWidth(1)
+        for (hx, hy) in CanvasView.handleOffsets {
+            let c = view(t.handle(hx, hy))
+            let square = CGRect(x: c.x - 4, y: c.y - 4, width: 8, height: 8)
+            ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx.fill(square)
+            ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
+            ctx.stroke(square)
+        }
+        ctx.restoreGState()
     }
 
     /// Renders the view offscreen (used by the self-test).

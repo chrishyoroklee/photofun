@@ -5,41 +5,45 @@ import PhotoFunCore
 struct LayerOperation {
     let name: String
     var params: [SliderParam] = []
+    /// Set for colour adjustments, which can also be added as adjustment layers.
+    var kind: Adjustment.Kind?
     let apply: (inout Bitmap, [Double]) -> Void
 
     var menuTitle: String { params.isEmpty ? name : name + "…" }
 }
 
 enum Operations {
-    static let adjustments: [LayerOperation] = [
-        LayerOperation(name: "Brightness/Contrast", params: [
-            SliderParam(name: "Brightness", min: -100, max: 100, value: 0),
-            SliderParam(name: "Contrast", min: -100, max: 100, value: 0),
-        ]) { $0.adjustBrightnessContrast(brightness: $1[0], contrast: $1[1]) },
-        LayerOperation(name: "Levels", params: [
-            SliderParam(name: "Black Point", min: 0, max: 254, value: 0),
-            SliderParam(name: "White Point", min: 1, max: 255, value: 255),
-            SliderParam(name: "Gamma", min: 0.1, max: 5, value: 1),
-        ]) { $0.adjustLevels(black: $1[0], white: $1[1], gamma: $1[2]) },
-        LayerOperation(name: "Hue/Saturation", params: [
-            SliderParam(name: "Hue", min: -180, max: 180, value: 0),
-            SliderParam(name: "Saturation", min: -100, max: 100, value: 0),
-            SliderParam(name: "Lightness", min: -100, max: 100, value: 0),
-        ]) { $0.adjustHueSaturation(hue: $1[0], saturation: $1[1], lightness: $1[2]) },
-        LayerOperation(name: "Color Balance", params: [
-            SliderParam(name: "Red", min: -100, max: 100, value: 0),
-            SliderParam(name: "Green", min: -100, max: 100, value: 0),
-            SliderParam(name: "Blue", min: -100, max: 100, value: 0),
-        ]) { $0.adjustColorBalance(red: $1[0], green: $1[1], blue: $1[2]) },
-        LayerOperation(name: "Threshold", params: [
-            SliderParam(name: "Level", min: 1, max: 255, value: 128),
-        ]) { $0.threshold(level: $1[0]) },
-        LayerOperation(name: "Posterize", params: [
-            SliderParam(name: "Levels", min: 2, max: 32, value: 4, integer: true),
-        ]) { $0.posterize(levels: Int($1[0])) },
-        LayerOperation(name: "Invert") { bitmap, _ in bitmap.invert() },
-        LayerOperation(name: "Desaturate") { bitmap, _ in bitmap.desaturate() },
-    ]
+    static func params(for kind: Adjustment.Kind) -> [SliderParam] {
+        switch kind {
+        case .brightnessContrast:
+            return [SliderParam(name: "Brightness", min: -100, max: 100, value: 0),
+                    SliderParam(name: "Contrast", min: -100, max: 100, value: 0)]
+        case .levels:
+            return [SliderParam(name: "Black Point", min: 0, max: 254, value: 0),
+                    SliderParam(name: "White Point", min: 1, max: 255, value: 255),
+                    SliderParam(name: "Gamma", min: 0.1, max: 5, value: 1)]
+        case .hueSaturation:
+            return [SliderParam(name: "Hue", min: -180, max: 180, value: 0),
+                    SliderParam(name: "Saturation", min: -100, max: 100, value: 0),
+                    SliderParam(name: "Lightness", min: -100, max: 100, value: 0)]
+        case .colorBalance:
+            return [SliderParam(name: "Red", min: -100, max: 100, value: 0),
+                    SliderParam(name: "Green", min: -100, max: 100, value: 0),
+                    SliderParam(name: "Blue", min: -100, max: 100, value: 0)]
+        case .threshold:
+            return [SliderParam(name: "Level", min: 1, max: 255, value: 128)]
+        case .posterize:
+            return [SliderParam(name: "Levels", min: 2, max: 32, value: 4, integer: true)]
+        case .invert, .desaturate:
+            return []
+        }
+    }
+
+    static let adjustments: [LayerOperation] = Adjustment.Kind.allCases.map { kind in
+        LayerOperation(name: kind.displayName, params: params(for: kind), kind: kind) { bitmap, values in
+            Adjustment(kind: kind, values: values).apply(to: &bitmap)
+        }
+    }
 
     static let filters: [LayerOperation] = [
         LayerOperation(name: "Gaussian Blur", params: [

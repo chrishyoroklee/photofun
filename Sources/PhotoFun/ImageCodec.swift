@@ -4,13 +4,14 @@ import UniformTypeIdentifiers
 import PhotoFunCore
 
 enum ExportFormat: Int, CaseIterable {
-    case png, jpeg, tiff
+    case png, jpeg, tiff, psd
 
     var title: String {
         switch self {
         case .png: return "PNG"
         case .jpeg: return "JPEG"
         case .tiff: return "TIFF"
+        case .psd: return "Photoshop (PSD)"
         }
     }
 
@@ -19,6 +20,7 @@ enum ExportFormat: Int, CaseIterable {
         case .png: return .png
         case .jpeg: return .jpeg
         case .tiff: return .tiff
+        case .psd: return UTType("com.adobe.photoshop-image") ?? UTType(filenameExtension: "psd") ?? .data
         }
     }
 
@@ -27,6 +29,7 @@ enum ExportFormat: Int, CaseIterable {
         case "png": self = .png
         case "jpg", "jpeg": self = .jpeg
         case "tif", "tiff": self = .tiff
+        case "psd": self = .psd
         default: return nil
         }
     }
@@ -35,17 +38,22 @@ enum ExportFormat: Int, CaseIterable {
 enum CodecError: LocalizedError {
     case unreadable(String)
     case unwritable(String)
+    case unsupported(String, String)
 
     var errorDescription: String? {
         switch self {
         case .unreadable(let name): return "“\(name)” could not be opened as an image."
         case .unwritable(let name): return "“\(name)” could not be written."
+        case .unsupported(let name, let why): return "“\(name)” could not be opened. \(why)"
         }
     }
 }
 
 enum ImageCodec {
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    /// sRGB profile, embedded in exported PSDs.
+    static var iccProfile: Data? { sRGB.copyICCData() as Data? }
 
     static var documentType: UTType {
         UTType(filenameExtension: DocumentFile.fileExtension) ?? .data
@@ -131,6 +139,16 @@ enum ImageCodec {
         if url.pathExtension.lowercased() == DocumentFile.fileExtension {
             return try DocumentFile.decode(try Data(contentsOf: url))
         }
+        if url.pathExtension.lowercased() == "psd" {
+            let data = try Data(contentsOf: url)
+            do {
+                return try PSDFile.decode(data)
+            } catch {
+                // Variants our reader does not handle (16-bit, CMYK, ZIP…): let Image I/O flatten it.
+                if let bitmap = loadImage(from: url) { return Document(bitmap: bitmap) }
+                throw CodecError.unsupported(url.lastPathComponent, String(describing: error))
+            }
+        }
         guard let bitmap = loadImage(from: url) else {
             throw CodecError.unreadable(url.lastPathComponent)
         }
@@ -161,6 +179,7 @@ enum ImageCodec {
     }
 
     static func encode(_ bitmap: Bitmap, format: ExportFormat, quality: Double = 0.92) -> Data? {
+        if format == .psd { return PSDFile.encode(Document(bitmap: bitmap), iccProfile: iccProfile) }
         var source = bitmap
         if format == .jpeg {
             // JPEG has no alpha: flatten onto white.
@@ -185,22 +204,40 @@ enum ImageCodec {
         try data.write(to: url, options: .atomic)
     }
 
+    /// Exports a document: PSD keeps its layers, the other formats are flattened.
+    static func export(_ document: Document, to url: URL, format: ExportFormat) throws {
+        if format == .psd {
+            try PSDFile.encode(document, iccProfile: iccProfile).write(to: url, options: .atomic)
+        } else {
+            try export(document.flattenedBitmap(), to: url, format: format)
+        }
+    }
+
     static func save(_ document: Document, to url: URL) throws {
         try DocumentFile.encode(document).write(to: url, options: .atomic)
     }
 
     // MARK: Text
 
-    /// Rasterises a string into a document-sized bitmap with its top-left corner at (x, y).
-    static func renderText(_ text: String, fontName: String?, fontSize: CGFloat, color: RGBA,
-                           atX x: CGFloat, y: CGFloat, width: Int, height: Int) -> Bitmap? {
-        let font = fontName.flatMap { NSFont(name: $0, size: fontSize) } ?? NSFont.systemFont(ofSize: fontSize)
-        let attributes: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: color.nsColor]
-        let string = NSAttributedString(string: text, attributes: attributes)
+    static func font(family: String?, size: CGFloat) -> NSFont {
+        if let family = family {
+            if let font = NSFontManager.shared.font(withFamily: family, traits: [], weight: 5, size: size) { return font }
+            if let font = NSFont(name: family, size: size) { return font }
+        }
+        return NSFont.systemFont(ofSize: size)
+    }
+
+    /// Rasterises text into a document-sized bitmap.
+    static func renderText(_ text: TextContent, width: Int, height: Int) -> Bitmap? {
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font(family: text.fontName, size: CGFloat(text.fontSize)),
+            .foregroundColor: text.color.nsColor,
+        ]
+        let string = NSAttributedString(string: text.string, attributes: attributes)
         return render(width: width, height: height) { ctx in
             let previous = NSGraphicsContext.current
             NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: true)
-            string.draw(at: NSPoint(x: x, y: y))
+            string.draw(at: NSPoint(x: text.x, y: text.y))
             NSGraphicsContext.current = previous
         }
     }

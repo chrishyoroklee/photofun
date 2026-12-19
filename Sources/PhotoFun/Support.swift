@@ -214,3 +214,127 @@ final class SliderDialog: NSObject {
         }
     }
 }
+
+final class ClosureColorWell: NSColorWell {
+    var onChange: ((NSColor) -> Void)?
+
+    convenience init(color: NSColor, onChange: @escaping (NSColor) -> Void) {
+        self.init(frame: NSRect(x: 0, y: 0, width: 44, height: 22))
+        self.color = color
+        self.onChange = onChange
+        target = self
+        action = #selector(colorChanged)
+    }
+
+    @objc private func colorChanged() { onChange?(color) }
+}
+
+/// Layer effects editor with live preview: drop shadow, stroke and colour overlay.
+final class LayerStyleDialog: NSObject {
+    private var shadow: DropShadow
+    private var stroke: StrokeStyle
+    private var overlay: ColorOverlay
+    private var shadowOn: Bool
+    private var strokeOn: Bool
+    private var overlayOn: Bool
+    private let onChange: (LayerStyle) -> Void
+
+    init(style: LayerStyle, defaultColor: RGBA, onChange: @escaping (LayerStyle) -> Void) {
+        shadowOn = style.dropShadow != nil
+        strokeOn = style.stroke != nil
+        overlayOn = style.colorOverlay != nil
+        shadow = style.dropShadow ?? DropShadow()
+        var newStroke = StrokeStyle()
+        newStroke.color = defaultColor
+        stroke = style.stroke ?? newStroke
+        var newOverlay = ColorOverlay()
+        newOverlay.color = defaultColor
+        overlay = style.colorOverlay ?? newOverlay
+        self.onChange = onChange
+    }
+
+    var style: LayerStyle {
+        var s = LayerStyle()
+        if shadowOn { s.dropShadow = shadow }
+        if strokeOn { s.stroke = stroke }
+        if overlayOn { s.colorOverlay = overlay }
+        return s
+    }
+
+    private func changed() { onChange(style) }
+
+    func makeView() -> NSView {
+        let rowHeight: CGFloat = 26
+        let rows = 10
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: CGFloat(rows) * rowHeight))
+        var row = 0
+        func y() -> CGFloat { view.frame.height - CGFloat(row + 1) * rowHeight + 3 }
+
+        func header(_ title: String, on: Bool, color: RGBA, toggle: @escaping (Bool) -> Void, setColor: @escaping (RGBA) -> Void) {
+            let box = ClosureButton(checkboxTitle: title, checked: on) {}
+            box.onClick = { [unowned box, weak self] in
+                toggle(box.state == .on)
+                self?.changed()
+            }
+            box.controlSize = .regular
+            box.font = NSFont.boldSystemFont(ofSize: NSFont.systemFontSize)
+            box.frame = NSRect(x: 0, y: y(), width: 240, height: 20)
+            let well = ClosureColorWell(color: color.nsColor) { [weak self] c in
+                var picked = RGBA(nsColor: c)
+                picked.a = 255
+                setColor(picked)
+                self?.changed()
+            }
+            well.frame = NSRect(x: 330, y: y() - 1, width: 44, height: 22)
+            view.addSubview(box)
+            view.addSubview(well)
+            row += 1
+        }
+
+        func slider(_ title: String, min: Double, max: Double, value: Double, suffix: String = "", set: @escaping (Double) -> Void) {
+            let label = makeLabel(title, size: NSFont.systemFontSize)
+            label.alignment = .right
+            label.frame = NSRect(x: 0, y: y(), width: 100, height: 20)
+            let valueLabel = makeLabel("\(Int(value.rounded()))\(suffix)", size: NSFont.systemFontSize)
+            valueLabel.frame = NSRect(x: 318, y: y(), width: 60, height: 20)
+            let control = ClosureSlider(min: min, max: max, value: value) { [weak self] v in
+                set(v)
+                valueLabel.stringValue = "\(Int(v.rounded()))\(suffix)"
+                self?.changed()
+            }
+            control.controlSize = .regular
+            control.frame = NSRect(x: 108, y: y(), width: 200, height: 20)
+            view.addSubview(label)
+            view.addSubview(control)
+            view.addSubview(valueLabel)
+            row += 1
+        }
+
+        header("Drop Shadow", on: shadowOn, color: shadow.color, toggle: { [unowned self] in self.shadowOn = $0 },
+               setColor: { [unowned self] in self.shadow.color = $0 })
+        slider("Opacity", min: 0, max: 100, value: shadow.opacity * 100, suffix: "%") { [unowned self] in self.shadow.opacity = $0 / 100 }
+        slider("Angle", min: -180, max: 180, value: shadow.angle, suffix: "°") { [unowned self] in self.shadow.angle = $0 }
+        slider("Distance", min: 0, max: 100, value: shadow.distance, suffix: " px") { [unowned self] in self.shadow.distance = $0.rounded() }
+        slider("Blur", min: 0, max: 50, value: shadow.blur, suffix: " px") { [unowned self] in self.shadow.blur = $0.rounded() }
+        header("Stroke", on: strokeOn, color: stroke.color, toggle: { [unowned self] in self.strokeOn = $0 },
+               setColor: { [unowned self] in self.stroke.color = $0 })
+        slider("Size", min: 1, max: 50, value: stroke.size, suffix: " px") { [unowned self] in self.stroke.size = $0.rounded() }
+        slider("Opacity", min: 0, max: 100, value: stroke.opacity * 100, suffix: "%") { [unowned self] in self.stroke.opacity = $0 / 100 }
+        header("Color Overlay", on: overlayOn, color: overlay.color, toggle: { [unowned self] in self.overlayOn = $0 },
+               setColor: { [unowned self] in self.overlay.color = $0 })
+        slider("Opacity", min: 0, max: 100, value: overlay.opacity * 100, suffix: "%") { [unowned self] in self.overlay.opacity = $0 / 100 }
+        return view
+    }
+
+    /// Returns the chosen style, or nil if cancelled.
+    func run() -> LayerStyle? {
+        let alert = NSAlert()
+        alert.messageText = "Layer Style"
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Cancel")
+        alert.accessoryView = makeView()
+        let response = alert.runModal()
+        NSColorPanel.shared.orderOut(nil)
+        return response == .alertFirstButtonReturn ? style : nil
+    }
+}

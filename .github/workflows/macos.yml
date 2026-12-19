@@ -34,15 +34,48 @@ jobs:
             exit 1
           }
 
+      - name: PSD cross-check against psd-tools
+        run: |
+          set -o pipefail
+          python3 -m venv .venv && .venv/bin/pip install -q psd-tools pillow
+          mkdir -p psd-check
+          .venv/bin/python scripts/check-psd.py make psd-check
+          PHOTOFUN_PSD_DIR="$PWD/psd-check" swift test --filter testPSDInteropFiles 2>&1 | tee psd.log
+          grep -q "PSD-INTEROP read psd-tools file OK" psd.log || { echo "::error::PhotoFun did not read the psd-tools file"; exit 1; }
+          .venv/bin/python scripts/check-psd.py check psd-check 2>&1 | tee psd-check.log || {
+            grep -E "^FAIL" psd-check.log | head -n 10 | while IFS= read -r line; do echo "::error::${line}"; done
+            exit 1
+          }
+          echo "::notice::PSD cross-check passed ($(grep -c '^ok' psd-check.log) checks)"
+
       - name: App self-test
         run: |
           set -o pipefail
-          "$(swift build -c release --show-bin-path)/PhotoFun" --selftest 2>&1 | tee selftest.log || {
+          "$(swift build -c release --show-bin-path)/PhotoFun" --selftest --screenshots "$PWD/shots" 2>&1 | tee selftest.log || {
             grep -E "^FAIL" selftest.log | head -n 10 | while IFS= read -r line; do echo "::error::${line}"; done
             tail -n 8 selftest.log | while IFS= read -r line; do echo "::warning::${line}"; done
             exit 1
           }
           echo "::notice::$(grep -c '^ok' selftest.log) self-test checks passed"
+
+      # The screenshots are published as annotations (base64 in chunks) so they can be read
+      # through the checks API as well as downloaded from the artifact below.
+      - name: Screenshot 1
+        if: always()
+        run: 'test -f shots/shot1.jpg && base64 -i shots/shot1.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT1 %02d %s\n", NR, $0}'' || true'
+      - name: Screenshot 2
+        if: always()
+        run: 'test -f shots/shot2.jpg && base64 -i shots/shot2.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT2 %02d %s\n", NR, $0}'' || true'
+      - name: Screenshot 3
+        if: always()
+        run: 'test -f shots/shot3.jpg && base64 -i shots/shot3.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT3 %02d %s\n", NR, $0}'' || true'
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: screenshots
+          path: shots
+          if-no-files-found: ignore
 
       - name: Package app
         run: |

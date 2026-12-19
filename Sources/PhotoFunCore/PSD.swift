@@ -82,7 +82,8 @@ public enum PSDFile {
         return result
     }
 
-    public static func encode(_ doc: Document) -> Data {
+    /// `iccProfile`, when given, is embedded so other applications interpret the colours as intended.
+    public static func encode(_ doc: Document, iccProfile: Data? = nil) -> Data {
         let w = doc.width, h = doc.height
         var out = Writer()
         // File header.
@@ -95,7 +96,18 @@ public enum PSDFile {
         out.u16(8)
         out.u16(3)  // RGB
         out.u32(0)  // colour mode data
-        out.u32(0)  // image resources
+        // Image resources: optionally the ICC profile (resource 1039).
+        var resources = Writer()
+        if let icc = iccProfile, !icc.isEmpty {
+            resources.ascii("8BIM")
+            resources.u16(1039)
+            resources.u16(0)  // empty name
+            resources.u32(icc.count)
+            resources.append([UInt8](icc))
+            if icc.count % 2 != 0 { resources.u8(0) }
+        }
+        out.u32(resources.bytes.count)
+        out.append(resources.bytes)
 
         // Layer records and their channel data.
         let layers = exportLayers(of: doc)

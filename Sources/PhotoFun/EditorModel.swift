@@ -118,7 +118,14 @@ final class EditorModel {
     var onStateChanged: (() -> Void)?
     var onColorsChanged: (() -> Void)?
 
+    /// Called before a change that should not land in the middle of an on-canvas interaction
+    /// (the canvas uses it to apply a pending free transform first).
+    var beforeExternalChange: (() -> Void)?
+
     private var outlineCache: [OutlineSegment]?
+    private var editingMaskFlag = false
+    /// Greyscale working copy of the mask being painted, kept for the duration of a stroke.
+    private var maskScratch: Bitmap?
 
     init(document: Document, title: String, historyName: String = "New") {
         self.document = document
@@ -134,6 +141,7 @@ final class EditorModel {
         let sizeChanged = newDocument.width != document.width || newDocument.height != document.height
         document = newDocument
         outlineCache = nil
+        maskScratch = nil
         if sizeChanged {
             composite = document.flattenedBitmap()
         } else {
@@ -142,11 +150,65 @@ final class EditorModel {
         onCanvasChanged?(nil)
     }
 
-    /// Edits the active layer's pixels in place within `rect` without recording history (brush strokes).
+    /// Edits the paint target (the active layer's pixels, or its mask) in place within `rect`
+    /// without recording history. Used for brush strokes.
     func mutateActiveLayerLive(rect: IntRect, _ body: (inout Bitmap) -> Void) {
-        body(&document.layers[document.activeIndex].bitmap)
-        document.composite(into: &composite, rect: rect)
-        onCanvasChanged?(rect)
+        let index = document.activeIndex
+        if isEditingMask {
+            if maskScratch == nil { maskScratch = document.layers[index].mask?.bitmap }
+            if var scratch = maskScratch {
+                maskScratch = nil  // keep the buffer uniquely referenced while it is painted
+                body(&scratch)
+                document.layers[index].mask?.assign(from: scratch, rect: rect)
+                maskScratch = scratch
+            }
+        } else {
+            body(&document.layers[index].bitmap)
+        }
+        let dirty = document.affectedRect(forChange: rect, inLayer: index)
+        document.composite(into: &composite, rect: dirty)
+        onCanvasChanged?(dirty)
+    }
+
+    /// Runs a pixel operation on the paint target, limited to the selection, as one undo step.
+    func performOnTarget(_ name: String, _ body: @escaping (inout Bitmap) -> Void) {
+        let onMask = isEditingMask
+        perform(name) { d in
+            if onMask { d.modifyActiveMask(body) } else { d.modifyActiveLayer(body) }
+        }
+    }
+
+    // MARK: Paint target
+
+    /// True when tools paint on the active layer's mask rather than its pixels.
+    var isEditingMask: Bool { editingMaskFlag && document.activeLayer.mask != nil }
+
+    func setEditingMask(_ editing: Bool) {
+        editingMaskFlag = editing
+        maskScratch = nil
+        onStateChanged?()
+    }
+
+    /// The image the painting tools currently work on.
+    func targetBitmap() -> Bitmap {
+        if isEditingMask, let mask = document.activeLayer.mask { return mask.bitmap }
+        return document.activeLayer.bitmap
+    }
+
+    /// Masks are greyscale: colours paint as their luminance.
+    func paintColor(_ color: RGBA) -> RGBA {
+        guard isEditingMask else { return color }
+        let lum = UInt8((Int(color.r) * 77 + Int(color.g) * 150 + Int(color.b) * 29 + 128) >> 8)
+        return RGBA(r: lum, g: lum, b: lum, a: color.a)
+    }
+
+    func selectLayer(_ index: Int, editMask: Bool) {
+        guard document.layers.indices.contains(index) else { return }
+        beforeExternalChange?()
+        document.activeIndex = index
+        editingMaskFlag = editMask && document.layers[index].mask != nil
+        maskScratch = nil
+        onStateChanged?()
     }
 
     /// Records the current document as a new undo step.
@@ -158,6 +220,7 @@ final class EditorModel {
 
     /// Applies a change and records it as one undo step.
     func perform(_ name: String, _ body: (inout Document) -> Void) {
+        beforeExternalChange?()
         var copy = document
         body(&copy)
         setDocumentLive(copy)
@@ -167,7 +230,10 @@ final class EditorModel {
     /// Changes that are not undoable steps on their own (active layer, visibility toggles while previewing).
     func setActiveLayer(_ index: Int) {
         guard document.layers.indices.contains(index), index != document.activeIndex else { return }
+        beforeExternalChange?()
         document.activeIndex = index
+        editingMaskFlag = false
+        maskScratch = nil
         onStateChanged?()
     }
 
@@ -182,6 +248,7 @@ final class EditorModel {
     }
 
     func jumpHistory(to index: Int) {
+        beforeExternalChange?()
         guard index != history.index, let doc = history.jump(to: index) else { return }
         restore(doc)
     }
@@ -203,9 +270,15 @@ final class EditorModel {
 
     // MARK: Queries
 
-    var canPaintOnActiveLayer: Bool {
+    var canPaintOnActiveLayer: Bool { paintBlockedReason == nil }
+
+    /// Why painting is not possible right now, or nil if it is.
+    var paintBlockedReason: String? {
         let layer = document.activeLayer
-        return layer.visible && !layer.locked
+        if layer.locked { return "The layer is locked." }
+        if !layer.visible { return "The layer is hidden." }
+        if layer.isAdjustment && !isEditingMask { return "Adjustment layers have no pixels. Add a mask to paint where it applies." }
+        return nil
     }
 
     var selectionOutline: [OutlineSegment] {
