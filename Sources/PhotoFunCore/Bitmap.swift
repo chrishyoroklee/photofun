@@ -61,6 +61,20 @@ public struct Bitmap: Equatable {
 
     public var bounds: IntRect { IntRect(x: 0, y: 0, width: width, height: height) }
 
+    private static let blankLock = NSLock()
+    private static var blankCache: Bitmap?
+
+    /// A fully transparent bitmap that shares its storage with other blanks of the same size
+    /// (for layers that have no pixels of their own, such as groups and adjustment layers).
+    public static func blank(width: Int, height: Int) -> Bitmap {
+        blankLock.lock()
+        defer { blankLock.unlock() }
+        if let cached = blankCache, cached.width == width, cached.height == height { return cached }
+        let fresh = Bitmap(width: width, height: height)
+        blankCache = fresh
+        return fresh
+    }
+
     public subscript(x: Int, y: Int) -> RGBA {
         get {
             guard x >= 0, y >= 0, x < width, y < height else { return .clear }

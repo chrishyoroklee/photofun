@@ -23,6 +23,10 @@ public enum StrokeKind: Equatable {
     case erase
     /// Paints pixels sampled from the layer at an offset (clone stamp).
     case clone(dx: Int, dy: Int)
+    /// Lightens what is already there (exposure 0...1).
+    case dodge(exposure: Double)
+    /// Darkens what is already there (exposure 0...1).
+    case burn(exposure: Double)
 }
 
 /// One continuous brush stroke. Accumulates dab coverage, then re-renders the affected
@@ -143,6 +147,20 @@ public struct StrokeSession {
                                 if sx < 0 || sy < 0 || sx >= w || sy >= h { continue }
                                 let si = (sy * w + sx) * 4
                                 blendNormal(tbase + i, Int(b[si]), Int(b[si + 1]), Int(b[si + 2]), (c * Int(b[si + 3]) + 127) / 255)
+                            case .dodge(let exposure):
+                                let k: Int = Int((clamp01(exposure) * Double(c)).rounded())
+                                for ch in 0..<3 {
+                                    let v: Int = Int(b[i + ch])
+                                    let gain: Int = (255 - v) * k / 510
+                                    t[i + ch] = UInt8(min(255, v + gain))
+                                }
+                            case .burn(let exposure):
+                                let k: Int = Int((clamp01(exposure) * Double(c)).rounded())
+                                for ch in 0..<3 {
+                                    let v: Int = Int(b[i + ch])
+                                    let loss: Int = v * k / 510
+                                    t[i + ch] = UInt8(max(0, v - loss))
+                                }
                             }
                         }
                     }

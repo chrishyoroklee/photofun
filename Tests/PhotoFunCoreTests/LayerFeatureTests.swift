@@ -114,6 +114,8 @@ final class LayerFeatureTests: XCTestCase {
             (Adjustment(kind: .threshold, values: [100]), { $0.threshold(level: 100) }),
             (Adjustment(kind: .posterize, values: [3]), { $0.posterize(levels: 3) }),
             (Adjustment(kind: .invert), { $0.invert() }),
+            (Adjustment.curves(master: [CurvePoint(x: 0, y: 20), CurvePoint(x: 255, y: 230)]),
+             { $0.adjustCurves(master: [CurvePoint(x: 0, y: 20), CurvePoint(x: 255, y: 230)]) }),
             (Adjustment(kind: .desaturate), { $0.desaturate() }),
         ]
         XCTAssertEqual(cases.count, Adjustment.Kind.allCases.count)

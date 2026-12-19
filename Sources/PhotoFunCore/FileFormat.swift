@@ -4,11 +4,12 @@ import Foundation
 ///
 /// Layout: "PFUN" magic, 1 version byte, UInt32 LE header length, JSON header,
 /// then for each layer (bottom first): UInt32 LE byte count + PackBits-compressed planar RGBA,
-/// followed (version 2, when the header says the layer has a mask) by the mask in the same framing.
+/// followed (version 2+, when the header says the layer has a mask) by the mask in the same framing,
+/// and (version 3, for placed images) by the original pixels.
 public enum DocumentFile {
     public static let fileExtension = "pfun"
     static let magic: [UInt8] = [0x50, 0x46, 0x55, 0x4E]
-    static let version: UInt8 = 2
+    static let version: UInt8 = 3
 
     public enum FormatError: Error, Equatable {
         case notAPhotoFunFile
@@ -29,11 +30,55 @@ public enum DocumentFile {
             var adjustment: Adjustment?
             var style: LayerStyle?
             var text: TextContent?
+            // Added in version 3.
+            var id: Int?
+            var parentID: Int?
+            var isGroup: Bool?
+            var collapsed: Bool?
+            var shape: ShapeContent?
+            var smartTransform: Affine?
+            var smartWidth: Int?
+            var smartHeight: Int?
         }
         var width: Int
         var height: Int
         var activeIndex: Int
         var layers: [LayerInfo]
+        var guides: [Guide]?
+    }
+
+    private static func packedPlanes(_ bitmap: Bitmap) -> [UInt8] {
+        // Planar layout compresses far better than interleaved RGBA.
+        let n = bitmap.width * bitmap.height
+        var planar = [UInt8](repeating: 0, count: n * 4)
+        bitmap.data.withUnsafeBufferPointer { d in
+            planar.withUnsafeMutableBufferPointer { p in
+                for i in 0..<n {
+                    p[i] = d[i * 4]
+                    p[n + i] = d[i * 4 + 1]
+                    p[2 * n + i] = d[i * 4 + 2]
+                    p[3 * n + i] = d[i * 4 + 3]
+                }
+            }
+        }
+        return packBits(planar)
+    }
+
+    private static func unpackedPlanes(_ bytes: ArraySlice<UInt8>, width: Int, height: Int) -> Bitmap? {
+        let n = width * height
+        guard let planar = unpackBits(bytes, expectedCount: n * 4) else { return nil }
+        var pixels = [UInt8](repeating: 0, count: n * 4)
+        planar.withUnsafeBufferPointer { p in
+            pixels.withUnsafeMutableBufferPointer { d in
+                for i in 0..<n {
+                    d[i * 4] = p[i]
+                    d[i * 4 + 1] = p[n + i]
+                    d[i * 4 + 2] = p[2 * n + i]
+                    d[i * 4 + 3] = p[3 * n + i]
+                }
+            }
+        }
+        return Bitmap(width: width, height: height, data: pixels)
     }
 
     public static func encode(_ doc: Document) throws -> Data {
@@ -43,30 +88,29 @@ public enum DocumentFile {
                                                  visible: $0.visible, locked: $0.locked,
                                                  hasMask: $0.mask != nil, maskEnabled: $0.maskEnabled,
                                                  adjustment: $0.adjustment, style: $0.style.isEmpty ? nil : $0.style,
-                                                 text: $0.text)
-                            })
+                                                 text: $0.text, id: $0.id, parentID: $0.parentID,
+                                                 isGroup: $0.isGroup ? true : nil, collapsed: $0.collapsed ? true : nil,
+                                                 shape: $0.shape, smartTransform: $0.smart?.transform,
+                                                 smartWidth: $0.smart?.source.width, smartHeight: $0.smart?.source.height)
+                            }, guides: doc.guides.isEmpty ? nil : doc.guides)
         let json = try JSONEncoder().encode(header)
         var out = Data(magic)
         out.append(version)
         appendUInt32(&out, UInt32(json.count))
         out.append(json)
-        let n = doc.width * doc.height
         for layer in doc.layers {
-            // Planar layout compresses far better than interleaved RGBA.
-            var planar = [UInt8](repeating: 0, count: n * 4)
-            for i in 0..<n {
-                planar[i] = layer.bitmap.data[i * 4]
-                planar[n + i] = layer.bitmap.data[i * 4 + 1]
-                planar[2 * n + i] = layer.bitmap.data[i * 4 + 2]
-                planar[3 * n + i] = layer.bitmap.data[i * 4 + 3]
-            }
-            let packed = packBits(planar)
+            let packed = packedPlanes(layer.bitmap)
             appendUInt32(&out, UInt32(packed.count))
             out.append(contentsOf: packed)
             if let mask = layer.mask {
                 let packedMask = packBits(mask.data)
                 appendUInt32(&out, UInt32(packedMask.count))
                 out.append(contentsOf: packedMask)
+            }
+            if let smart = layer.smart {
+                let packedSource = packedPlanes(smart.source)
+                appendUInt32(&out, UInt32(packedSource.count))
+                out.append(contentsOf: packedSource)
             }
         }
         return out
@@ -75,7 +119,7 @@ public enum DocumentFile {
     public static func decode(_ data: Data) throws -> Document {
         let bytes = [UInt8](data)
         guard bytes.count >= 9, Array(bytes[0..<4]) == magic else { throw FormatError.notAPhotoFunFile }
-        guard bytes[4] == 1 || bytes[4] == version else { throw FormatError.unsupportedVersion(Int(bytes[4])) }
+        guard bytes[4] >= 1 && bytes[4] <= version else { throw FormatError.unsupportedVersion(Int(bytes[4])) }
         var pos = 5
         func readUInt32() throws -> Int {
             guard pos + 4 <= bytes.count else { throw FormatError.corrupt("unexpected end of file") }
@@ -100,18 +144,11 @@ public enum DocumentFile {
         for info in header.layers {
             let length = try readUInt32()
             guard pos + length <= bytes.count else { throw FormatError.corrupt("layer data truncated") }
-            guard let planar = unpackBits(bytes[pos..<(pos + length)], expectedCount: n * 4) else {
+            guard let bitmap = unpackedPlanes(bytes[pos..<(pos + length)], width: header.width, height: header.height) else {
                 throw FormatError.corrupt("layer data invalid")
             }
             pos += length
-            var pixels = [UInt8](repeating: 0, count: n * 4)
-            for i in 0..<n {
-                pixels[i * 4] = planar[i]
-                pixels[i * 4 + 1] = planar[n + i]
-                pixels[i * 4 + 2] = planar[2 * n + i]
-                pixels[i * 4 + 3] = planar[3 * n + i]
-            }
-            var layer = Layer(name: info.name, bitmap: Bitmap(width: header.width, height: header.height, data: pixels))
+            var layer = Layer(name: info.name, bitmap: bitmap)
             layer.opacity = clamp01(info.opacity)
             layer.blendMode = info.blendMode
             layer.visible = info.visible
@@ -131,9 +168,26 @@ public enum DocumentFile {
             layer.adjustment = info.adjustment
             layer.style = info.style ?? LayerStyle()
             layer.text = info.text
+            layer.id = info.id ?? 0
+            layer.parentID = info.parentID
+            layer.isGroup = info.isGroup ?? false
+            layer.collapsed = info.collapsed ?? false
+            layer.shape = info.shape
+            if let t = info.smartTransform, let sw = info.smartWidth, let sh = info.smartHeight {
+                guard sw > 0, sh > 0, sw <= 30000, sh <= 30000 else { throw FormatError.corrupt("invalid placed image") }
+                let sourceLength = try readUInt32()
+                guard pos + sourceLength <= bytes.count,
+                      let source = unpackedPlanes(bytes[pos..<(pos + sourceLength)], width: sw, height: sh) else {
+                    throw FormatError.corrupt("placed image data invalid")
+                }
+                pos += sourceLength
+                layer.smart = SmartContent(source: source, transform: t)
+            }
             layers.append(layer)
         }
-        return Document(width: header.width, height: header.height, layers: layers, activeIndex: header.activeIndex)
+        var doc = Document(width: header.width, height: header.height, layers: layers, activeIndex: header.activeIndex)
+        doc.guides = header.guides ?? []
+        return doc
     }
 
     private static func appendUInt32(_ data: inout Data, _ v: UInt32) {

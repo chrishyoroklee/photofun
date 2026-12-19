@@ -27,7 +27,10 @@ public struct Document: Equatable {
     public var activeIndex: Int
     /// nil means "no selection" (operations affect the whole layer).
     public var selection: Mask?
+    /// Ruler guides, in canvas pixels.
+    public var guides: [Guide] = []
     var layerCounter: Int = 1
+    var idCounter: Int = 0
 
     public init(width: Int, height: Int, background: RGBA? = .white) {
         self.width = max(1, width)
@@ -36,6 +39,7 @@ public struct Document: Equatable {
         let bitmap = background.map { Bitmap(width: w, height: h, fill: $0) } ?? Bitmap(width: w, height: h)
         self.layers = [Layer(name: background == nil ? "Layer 1" : "Background", bitmap: bitmap)]
         self.activeIndex = 0
+        fixStructure()
     }
 
     /// Single-layer document from an image.
@@ -44,6 +48,7 @@ public struct Document: Equatable {
         self.height = max(1, bitmap.height)
         self.layers = [Layer(name: layerName, bitmap: bitmap.width > 0 && bitmap.height > 0 ? bitmap : Bitmap(width: 1, height: 1))]
         self.activeIndex = 0
+        fixStructure()
     }
 
     init(width: Int, height: Int, layers: [Layer], activeIndex: Int) {
@@ -51,6 +56,7 @@ public struct Document: Equatable {
         self.layers = layers
         self.activeIndex = min(max(0, activeIndex), layers.count - 1)
         self.layerCounter = layers.count
+        fixStructure()
     }
 
     public var bounds: IntRect { IntRect(x: 0, y: 0, width: width, height: height) }
@@ -80,9 +86,7 @@ public struct Document: Equatable {
                 for k in 0..<(r.width * 4) { o[start + k] = 0 }
             }
         }
-        for layer in layers where layer.visible && layer.opacity > 0 {
-            Document.render(layer, onto: &out, rect: r)
-        }
+        renderMembers(of: nil, in: 0..<layers.count, onto: &out, rect: r)
     }
 
     public func flattenedBitmap() -> Bitmap {
@@ -186,7 +190,7 @@ public struct Document: Equatable {
 
     // MARK: Layer management
 
-    private mutating func nextLayerName() -> String {
+    mutating func nextLayerName() -> String {
         layerCounter += 1
         return "Layer \(layerCounter)"
     }
@@ -197,7 +201,10 @@ public struct Document: Equatable {
         let bmp = bitmap ?? Bitmap(width: width, height: height)
         precondition(bmp.width == width && bmp.height == height, "layer size mismatch")
         let index = min(layers.count, activeIndex + 1)
-        layers.insert(Layer(name: name ?? nextLayerName(), bitmap: bmp), at: index)
+        var layer = Layer(name: name ?? nextLayerName(), bitmap: bmp)
+        layer.id = newID()
+        layer.parentID = layers.indices.contains(activeIndex) ? layers[activeIndex].parentID : nil
+        layers.insert(layer, at: index)
         activeIndex = index
         return index
     }
@@ -205,25 +212,44 @@ public struct Document: Equatable {
     /// Removes a layer. The last remaining layer cannot be removed.
     @discardableResult
     public mutating func deleteLayer(at index: Int) -> Bool {
-        guard layers.count > 1, layers.indices.contains(index) else { return false }
-        layers.remove(at: index)
-        if activeIndex > index || activeIndex >= layers.count { activeIndex = max(0, activeIndex - 1) }
+        guard layers.indices.contains(index) else { return false }
+        let block = blockRange(at: index)
+        guard layers.count > block.count else { return false }
+        layers.removeSubrange(block)
+        if activeIndex >= block.upperBound {
+            activeIndex -= block.count
+        } else if activeIndex >= block.lowerBound {
+            activeIndex = max(0, block.lowerBound - 1)
+        }
+        activeIndex = min(activeIndex, layers.count - 1)
         return true
     }
 
     @discardableResult
     public mutating func duplicateLayer(at index: Int) -> Int? {
         guard layers.indices.contains(index) else { return nil }
-        var copy = layers[index]
-        copy.name += " copy"
-        layers.insert(copy, at: index + 1)
-        activeIndex = index + 1
-        return index + 1
+        let block = blockRange(at: index)
+        var copies = Array(layers[block])
+        // Fresh ids, with links inside the copied group pointing at the copies.
+        var remap = [Int: Int]()
+        for i in copies.indices {
+            let id = newID()
+            remap[copies[i].id] = id
+            copies[i].id = id
+        }
+        for i in copies.indices {
+            if let p = copies[i].parentID, let mapped = remap[p] { copies[i].parentID = mapped }
+        }
+        copies[copies.count - 1].name += " copy"
+        layers.insert(contentsOf: copies, at: block.upperBound)
+        activeIndex = block.upperBound + copies.count - 1
+        return activeIndex
     }
 
     @discardableResult
     public mutating func moveLayer(from: Int, to: Int) -> Bool {
         guard layers.indices.contains(from), layers.indices.contains(to), from != to else { return false }
+        guard !layers.contains(where: { $0.isGroup }) else { return false }  // grouped documents use moveLayerUp/Down
         let layer = layers.remove(at: from)
         layers.insert(layer, at: to)
         activeIndex = to
@@ -233,7 +259,9 @@ public struct Document: Equatable {
     /// Merges the layer at `index` into the one below it, baking masks, effects and adjustments.
     @discardableResult
     public mutating func mergeDown(at index: Int) -> Bool {
-        guard index > 0, layers.indices.contains(index), !layers[index - 1].isAdjustment else { return false }
+        guard index > 0, layers.indices.contains(index), !layers[index - 1].isAdjustment,
+              !layers[index].isGroup, !layers[index - 1].isGroup,
+              layers[index].parentID == layers[index - 1].parentID else { return false }
         let upper = layers[index]
         var lower = layers[index - 1]
         var baked = Bitmap(width: width, height: height)
@@ -253,7 +281,7 @@ public struct Document: Equatable {
 
     /// Replaces a layer's mask, effects and text with plain pixels that look the same.
     public mutating func rasterizeLayer(at index: Int) {
-        guard layers.indices.contains(index), !layers[index].isAdjustment else { return }
+        guard layers.indices.contains(index), !layers[index].isAdjustment, !layers[index].isGroup else { return }
         var source = layers[index]
         source.opacity = 1
         source.blendMode = .normal
@@ -267,7 +295,7 @@ public struct Document: Equatable {
     /// Adds an adjustment layer above the active layer.
     @discardableResult
     public mutating func addAdjustmentLayer(_ adjustment: Adjustment) -> Int {
-        let index = addLayer(name: adjustment.kind.displayName)
+        let index = addLayer(name: adjustment.kind.displayName, bitmap: Bitmap.blank(width: width, height: height))
         layers[index].adjustment = adjustment
         return index
     }
@@ -276,6 +304,7 @@ public struct Document: Equatable {
         let flat = flattenedBitmap()
         layers = [Layer(name: "Background", bitmap: flat)]
         activeIndex = 0
+        fixStructure()
     }
 
     /// Composites all visible layers into a new layer on top ("stamp visible").
@@ -283,6 +312,7 @@ public struct Document: Equatable {
         let flat = flattenedBitmap()
         activeIndex = layers.count - 1
         addLayer(name: "Merged", bitmap: flat)
+        layers[activeIndex].parentID = nil
     }
 
     // MARK: Whole-canvas geometry
@@ -294,6 +324,7 @@ public struct Document: Equatable {
         }
         width = newWidth; height = newHeight
         selection = nil
+        guides = []
     }
 
     public mutating func flipHorizontally() { mapLayers(newWidth: width, newHeight: height) { $0.flippedHorizontally() } }
@@ -329,6 +360,8 @@ public struct Document: Equatable {
         }
         width = nw; height = nh
         selection = nil
+        guides = guides.map { Guide(vertical: $0.vertical, position: $0.position + ($0.vertical ? ox : oy)) }
+
     }
 
     // MARK: Editing helpers
@@ -392,6 +425,29 @@ public final class History {
     public private(set) var entries: [Entry]
     public private(set) var index: Int
     public var limit: Int
+    /// Older states are dropped once the pixel data held by the history exceeds this many bytes.
+    public var byteLimit: Int = max(1 << 30, Int(min(UInt64(Int.max), ProcessInfo.processInfo.physicalMemory / 4)))
+
+    /// Bytes of pixel data held by all states together; states share whatever did not change between them.
+    public var storedBytes: Int {
+        var seen = Set<UnsafeRawPointer>()
+        var total = 0
+        func count(_ bytes: [UInt8]) {
+            bytes.withUnsafeBufferPointer { p in
+                if let base = p.baseAddress, seen.insert(UnsafeRawPointer(base)).inserted { total += p.count }
+            }
+        }
+        for entry in entries {
+            for layer in entry.document.layers {
+                count(layer.bitmap.data)
+                if let m = layer.mask { count(m.data) }
+                if let s = layer.smart { count(s.source.data) }
+                if let o = layer.offCanvas { count(o.bitmap.data) }
+            }
+            if let sel = entry.document.selection { count(sel.data) }
+        }
+        return total
+    }
 
     public init(initial: Document, name: String = "New", limit: Int = 50) {
         entries = [Entry(name: name, document: initial)]
@@ -409,6 +465,7 @@ public final class History {
         if index < entries.count - 1 { entries.removeSubrange((index + 1)...) }
         entries.append(Entry(name: name, document: document))
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
+        while entries.count > 2 && storedBytes > byteLimit { entries.removeFirst() }
         index = entries.count - 1
     }
 

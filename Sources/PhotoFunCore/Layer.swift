@@ -49,12 +49,13 @@ public enum BlendMode: String, CaseIterable, Codable {
 /// A non-destructive colour adjustment, used by adjustment layers.
 public struct Adjustment: Equatable, Codable {
     public enum Kind: String, Codable, CaseIterable {
-        case brightnessContrast, levels, hueSaturation, colorBalance, threshold, posterize, invert, desaturate
+        case brightnessContrast, levels, curves, hueSaturation, colorBalance, threshold, posterize, invert, desaturate
 
         public var displayName: String {
             switch self {
             case .brightnessContrast: return "Brightness/Contrast"
             case .levels: return "Levels"
+            case .curves: return "Curves"
             case .hueSaturation: return "Hue/Saturation"
             case .colorBalance: return "Color Balance"
             case .threshold: return "Threshold"
@@ -73,11 +74,44 @@ public struct Adjustment: Equatable, Codable {
         self.values = values
     }
 
+    /// Curves adjustment from control points (0...255) for the combined RGB curve and each channel.
+    public static func curves(master: [CurvePoint], red: [CurvePoint] = [], green: [CurvePoint] = [],
+                              blue: [CurvePoint] = []) -> Adjustment {
+        var values = [Double]()
+        for channel in [master, red, green, blue] {
+            values.append(Double(channel.count))
+            for p in channel { values.append(p.x); values.append(p.y) }
+        }
+        return Adjustment(kind: .curves, values: values)
+    }
+
+    /// The four point lists of a curves adjustment (master, red, green, blue).
+    public var curveChannels: [[CurvePoint]] {
+        var out = [[CurvePoint]]()
+        var i = 0
+        while out.count < 4 {
+            var points = [CurvePoint]()
+            if i < values.count {
+                let n = max(0, Int(values[i]))
+                i += 1
+                for _ in 0..<n where i + 1 < values.count {
+                    points.append(CurvePoint(x: values[i], y: values[i + 1]))
+                    i += 2
+                }
+            }
+            out.append(points)
+        }
+        return out
+    }
+
     public func apply(to bitmap: inout Bitmap) {
         func v(_ i: Int, _ fallback: Double) -> Double { i < values.count ? values[i] : fallback }
         switch kind {
         case .brightnessContrast: bitmap.adjustBrightnessContrast(brightness: v(0, 0), contrast: v(1, 0))
         case .levels: bitmap.adjustLevels(black: v(0, 0), white: v(1, 255), gamma: v(2, 1))
+        case .curves:
+            let c = curveChannels
+            bitmap.adjustCurves(master: c[0], red: c[1], green: c[2], blue: c[3])
         case .hueSaturation: bitmap.adjustHueSaturation(hue: v(0, 0), saturation: v(1, 0), lightness: v(2, 0))
         case .colorBalance: bitmap.adjustColorBalance(red: v(0, 0), green: v(1, 0), blue: v(2, 0))
         case .threshold: bitmap.threshold(level: v(0, 128))
@@ -143,10 +177,19 @@ public struct TextContent: Equatable, Codable {
     /// Top-left corner of the text block in canvas coordinates.
     public var x: Double
     public var y: Double
+    /// Styled text (RTF) when the layer mixes fonts, sizes or colours; `string` is its plain form.
+    public var rtf: Data?
+    /// Width the text wraps to; nil for a single unwrapped block.
+    public var boxWidth: Double?
+    /// 0 left, 1 centre, 2 right, 3 justified.
+    public var alignment: Int?
+    public var lineSpacing: Double?
 
-    public init(string: String, fontName: String? = nil, fontSize: Double, color: RGBA, x: Double, y: Double) {
+    public init(string: String, fontName: String? = nil, fontSize: Double, color: RGBA, x: Double, y: Double,
+                rtf: Data? = nil, boxWidth: Double? = nil, alignment: Int? = nil, lineSpacing: Double? = nil) {
         self.string = string; self.fontName = fontName; self.fontSize = fontSize
         self.color = color; self.x = x; self.y = y
+        self.rtf = rtf; self.boxWidth = boxWidth; self.alignment = alignment; self.lineSpacing = lineSpacing
     }
 }
 
@@ -164,8 +207,21 @@ public struct Layer: Equatable {
         didSet {
             offCanvas = nil
             text = nil
+            shape = nil
+            smart = nil
         }
     }
+    /// Unique within a document (assigned by the document).
+    public internal(set) var id: Int = 0
+    /// The group this layer belongs to. A group's members sit directly below its header layer.
+    public internal(set) var parentID: Int?
+    /// A group header: has no pixels of its own; its opacity, blend mode, mask and visibility apply to its members.
+    public internal(set) var isGroup: Bool = false
+    public var collapsed: Bool = false
+    /// Vector outline this layer is drawn from, so it stays sharp when transformed.
+    public internal(set) var shape: ShapeContent?
+    /// Original pixels of a placed image, so repeated transforms do not degrade it.
+    public internal(set) var smart: SmartContent?
     public var opacity: Double = 1
     public var blendMode: BlendMode = .normal
     public var visible: Bool = true
@@ -213,6 +269,12 @@ public struct Layer: Equatable {
         if var t = savedText {
             t.x += Double(dx); t.y += Double(dy)
             out.text = t
+        }
+        let move = Affine.translation(Double(dx), Double(dy))
+        if let sh = shape { out.shape = sh.transformed(by: move) }
+        if var sm = smart {
+            sm.transform = sm.transform.concatenating(move)
+            out.smart = sm
         }
         if let m = mask {
             // Newly exposed mask area takes the mask's corner value, so a "reveal all" mask stays one.

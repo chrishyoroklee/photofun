@@ -136,3 +136,76 @@ func hslToRGB(_ h: Float, _ s: Float, _ l: Float) -> (Float, Float, Float) {
     }
     return (channel(h + 1.0 / 3), channel(h), channel(h - 1.0 / 3))
 }
+
+/// A control point of a tone curve; both axes run 0...255.
+public struct CurvePoint: Equatable, Codable {
+    public var x: Double
+    public var y: Double
+    public init(x: Double, y: Double) { self.x = x; self.y = y }
+}
+
+public enum Curve {
+    /// 256-entry lookup table through the points (monotone cubic, so it never overshoots).
+    /// No points means the identity curve.
+    public static func lut(_ points: [CurvePoint]) -> [UInt8] {
+        var pts = points.sorted { $0.x < $1.x }
+        // Drop duplicate x positions.
+        var unique = [CurvePoint]()
+        for p in pts where unique.last.map({ p.x - $0.x > 1e-6 }) ?? true { unique.append(p) }
+        pts = unique
+        if pts.isEmpty { return (0...255).map { UInt8($0) } }
+        if pts.count == 1 { return [UInt8](repeating: clampByte(Float(pts[0].y)), count: 256) }
+        let n = pts.count
+        var slopes = [Double](repeating: 0, count: n - 1)
+        for i in 0..<(n - 1) { slopes[i] = (pts[i + 1].y - pts[i].y) / (pts[i + 1].x - pts[i].x) }
+        // Fritsch–Carlson tangents.
+        var m = [Double](repeating: 0, count: n)
+        m[0] = slopes[0]
+        m[n - 1] = slopes[n - 2]
+        if n > 2 {
+            for i in 1..<(n - 1) {
+                m[i] = slopes[i - 1] * slopes[i] <= 0 ? 0 : (slopes[i - 1] + slopes[i]) / 2
+            }
+        }
+        for i in 0..<(n - 1) {
+            if slopes[i] == 0 {
+                m[i] = 0; m[i + 1] = 0
+                continue
+            }
+            let a = m[i] / slopes[i], b = m[i + 1] / slopes[i]
+            let s = a * a + b * b
+            if s > 9 {
+                let tau = 3 / s.squareRoot()
+                m[i] = tau * a * slopes[i]
+                m[i + 1] = tau * b * slopes[i]
+            }
+        }
+        var out = [UInt8](repeating: 0, count: 256)
+        var seg = 0
+        for v in 0...255 {
+            let x = Double(v)
+            if x <= pts[0].x { out[v] = clampByte(Float(pts[0].y)); continue }
+            if x >= pts[n - 1].x { out[v] = clampByte(Float(pts[n - 1].y)); continue }
+            while seg < n - 2 && x > pts[seg + 1].x { seg += 1 }
+            let h = pts[seg + 1].x - pts[seg].x
+            let t = (x - pts[seg].x) / h
+            let t2 = t * t, t3 = t2 * t
+            let y = (2 * t3 - 3 * t2 + 1) * pts[seg].y + (t3 - 2 * t2 + t) * h * m[seg]
+                + (-2 * t3 + 3 * t2) * pts[seg + 1].y + (t3 - t2) * h * m[seg + 1]
+            out[v] = clampByte(Float(y))
+        }
+        return out
+    }
+}
+
+extension Bitmap {
+    /// Tone curves: `master` is applied to all three channels after the per-channel curves.
+    public mutating func adjustCurves(master: [CurvePoint], red: [CurvePoint] = [], green: [CurvePoint] = [],
+                                      blue: [CurvePoint] = []) {
+        let m = Curve.lut(master)
+        let r = Curve.lut(red).map { m[Int($0)] }
+        let g = Curve.lut(green).map { m[Int($0)] }
+        let b = Curve.lut(blue).map { m[Int($0)] }
+        applyLUT(r: r, g: g, b: b)
+    }
+}

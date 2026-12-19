@@ -55,30 +55,60 @@ public enum PSDFile {
         return out.bytes
     }
 
-    /// Layers as they will be written: effects baked, adjustment layers merged with what is below.
-    static func exportLayers(of doc: Document) -> [Layer] {
-        var result = [Layer]()
-        for layer in doc.layers {
-            if layer.isAdjustment {
-                guard layer.visible, layer.opacity > 0, !result.isEmpty else { continue }
-                let below = Document(width: doc.width, height: doc.height, layers: result + [layer], activeIndex: 0)
-                result = [Layer(name: "Merged (\(layer.name))", bitmap: below.flattenedBitmap())]
-            } else if !layer.style.isEmpty {
-                var source = layer
-                source.opacity = 1
-                source.blendMode = .normal
-                var baked = Bitmap(width: doc.width, height: doc.height)
-                Document.render(source, onto: &baked, rect: doc.bounds)
-                var flat = Layer(name: layer.name, bitmap: baked)
-                flat.opacity = layer.opacity
-                flat.blendMode = layer.blendMode
-                flat.visible = layer.visible
-                result.append(flat)
-            } else {
-                result.append(layer)
+    /// What a layer record stands for in the file.
+    enum Section { case layer, groupEnd, groupHeader }
+
+    /// Layers as they will be written: effects baked, groups bracketed by section markers, and
+    /// adjustment layers (or groups containing them) merged with everything below.
+    static func exportLayers(of doc: Document) -> [(layer: Layer, section: Section)] {
+        var result = [(layer: Layer, section: Section)]()
+        func baked(_ layer: Layer) -> Layer {
+            if layer.style.isEmpty { return layer }
+            var source = layer
+            source.opacity = 1
+            source.blendMode = .normal
+            var pixels = Bitmap(width: doc.width, height: doc.height)
+            Document.render(source, onto: &pixels, rect: doc.bounds)
+            var flat = Layer(name: layer.name, bitmap: pixels)
+            flat.opacity = layer.opacity
+            flat.blendMode = layer.blendMode
+            flat.visible = layer.visible
+            return flat
+        }
+        func emit(parent: Int?, range: Range<Int>) {
+            var i = range.lowerBound
+            while i < range.upperBound {
+                // Find the block that starts here: a plain layer, or a group ending at its header.
+                var top = i
+                if doc.layers[i].parentID != parent {
+                    var j = i + 1
+                    while j < range.upperBound && doc.layers[j].parentID != parent { j += 1 }
+                    if j < range.upperBound && doc.layers[j].isGroup { top = j }
+                }
+                let block = i...top
+                let needsMerge = block.contains { doc.layers[$0].isAdjustment && doc.isEffectivelyVisible($0) }
+                if needsMerge {
+                    // Only ever true at the top level: nested blocks are part of a merged top-level block.
+                    let below = Document(width: doc.width, height: doc.height, layers: Array(doc.layers[0...top]), activeIndex: 0)
+                    result = [(Layer(name: "Merged (\(doc.layers[top].name))", bitmap: below.flattenedBitmap()), .layer)]
+                } else if doc.layers[top].isAdjustment {
+                    // A hidden adjustment layer has no effect; leave it out.
+                } else if top > i || doc.layers[i].isGroup {
+                    var end = Layer(name: "</Layer group>", bitmap: Bitmap.blank(width: doc.width, height: doc.height))
+                    end.visible = true
+                    result.append((end, .groupEnd))
+                    if top > i { emit(parent: doc.layers[top].id, range: i..<top) }
+                    result.append((doc.layers[top], .groupHeader))
+                } else {
+                    result.append((baked(doc.layers[i]), .layer))
+                }
+                i = top + 1
             }
         }
-        if result.isEmpty { result = [Layer(name: "Layer 1", bitmap: Bitmap(width: doc.width, height: doc.height))] }
+        emit(parent: nil, range: 0..<doc.layers.count)
+        if !result.contains(where: { $0.section == .layer }) {
+            result.insert((Layer(name: "Layer 1", bitmap: Bitmap(width: doc.width, height: doc.height)), .layer), at: 0)
+        }
         return result
     }
 
@@ -113,8 +143,8 @@ public enum PSDFile {
         let layers = exportLayers(of: doc)
         var records = Writer()
         var channelData = Writer()
-        for layer in layers {
-            let box = layer.bitmap.contentBounds() ?? .zero
+        for (layer, section) in layers {
+            let box = section == .layer ? (layer.bitmap.contentBounds() ?? .zero) : .zero
             let bmp = layer.bitmap
             var channels: [(id: Int, data: [UInt8])] = []
             for (id, offset) in [(-1, 3), (0, 0), (1, 1), (2, 2)] {
@@ -133,7 +163,8 @@ public enum PSDFile {
                 channelData.append(channel.data)
             }
             records.ascii("8BIM")
-            records.ascii(blendKeys.first { $0.0 == layer.blendMode }?.1 ?? "norm")
+            let passThrough = section == .groupHeader && layer.blendMode == .normal
+            records.ascii(passThrough ? "pass" : (blendKeys.first { $0.0 == layer.blendMode }?.1 ?? "norm"))
             records.u8(Int((clamp01(layer.opacity) * 255).rounded()))
             records.u8(0)  // clipping
             records.u8(layer.visible ? 0 : 2)
@@ -163,6 +194,14 @@ public enum PSDFile {
             extra.u32(utf16.count)
             for unit in utf16 { extra.u16(Int(unit)) }
             if payload % 4 != 0 { extra.u16(0) }
+            if section != .layer {
+                // Section divider: 1 = open group, 2 = closed group, 3 = end of the group's members.
+                extra.ascii("8BIM"); extra.ascii("lsct")
+                extra.u32(12)
+                extra.u32(section == .groupEnd ? 3 : (layer.collapsed ? 2 : 1))
+                extra.ascii("8BIM")
+                extra.ascii(section == .groupEnd ? "norm" : "pass")
+            }
 
             records.u32(extra.bytes.count)
             records.append(extra.bytes)
@@ -230,7 +269,7 @@ public enum PSDFile {
         var opacity = 1.0
         var visible = true
         var name = ""
-        var isGroupMarker = false
+        var sectionType = 0
         var maskRect: IntRect?
         var maskDefault: UInt8 = 0
         var maskDisabled = false
@@ -360,7 +399,7 @@ public enum PSDFile {
                         rec.name = String(decoding: utf16, as: UTF16.self)
                     }
                 } else if tag == "lsct" || tag == "lsdk", length >= 4 {
-                    rec.isGroupMarker = (try r.u32()) != 0
+                    rec.sectionType = try r.u32()
                 }
                 r.pos = blockStart + length + (length % 2)
             }
@@ -369,6 +408,8 @@ public enum PSDFile {
         }
 
         var layers = [Layer]()
+        var openGroups = [Int]()
+        var nextID = 0
         for rec in records {
             let lw = max(0, rec.right - rec.left), lh = max(0, rec.bottom - rec.top)
             var planes = [Int: [UInt8]]()
@@ -386,11 +427,30 @@ public enum PSDFile {
                         }
                     }
                     mask = m
-                } else if channel.id >= -1 && channel.id < colorChannels && !rec.isGroupMarker {
+                } else if channel.id >= -1 && channel.id < colorChannels && rec.sectionType == 0 {
                     planes[channel.id] = try decodeChannel(r.bytes, start: start, length: channel.length, width: lw, height: lh)
                 }
             }
-            if rec.isGroupMarker { continue }
+            if rec.sectionType == 3 {
+                // Start of a group's members (they follow, bottom first, up to the group's header).
+                nextID += 1
+                openGroups.append(nextID)
+                continue
+            }
+            if rec.sectionType == 1 || rec.sectionType == 2 {
+                var group = Layer(name: rec.name.isEmpty ? "Group" : rec.name, bitmap: Bitmap.blank(width: width, height: height))
+                group.isGroup = true
+                group.collapsed = rec.sectionType == 2
+                if let id = openGroups.popLast() { group.id = id } else { nextID += 1; group.id = nextID }
+                group.parentID = openGroups.last
+                group.opacity = rec.opacity
+                group.blendMode = rec.blendMode
+                group.visible = rec.visible
+                group.mask = mask
+                group.maskEnabled = !rec.maskDisabled
+                layers.append(group)
+                continue
+            }
             var bitmap = Bitmap(width: width, height: height)
             let box = IntRect(x: rec.left, y: rec.top, width: lw, height: lh)
             let visible = box.intersection(IntRect(x: 0, y: 0, width: width, height: height))
@@ -416,7 +476,14 @@ public enum PSDFile {
             layer.visible = rec.visible
             layer.mask = mask
             layer.maskEnabled = !rec.maskDisabled
+            nextID += 1
+            layer.id = nextID
+            layer.parentID = openGroups.last
             layers.append(layer)
+        }
+        // A file that never closes a group leaves its members at the top level.
+        if !openGroups.isEmpty {
+            for i in layers.indices where layers[i].parentID.map({ openGroups.contains($0) }) ?? false { layers[i].parentID = nil }
         }
         return layers
     }
