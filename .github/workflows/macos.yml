@@ -58,18 +58,6 @@ jobs:
           }
           echo "::notice::$(grep -c '^ok' selftest.log) self-test checks passed"
 
-      # The screenshots are published as annotations (base64 in chunks) so they can be read
-      # through the checks API as well as downloaded from the artifact below.
-      - name: Screenshot 1
-        if: always()
-        run: 'test -f shots/shot1.jpg && base64 -i shots/shot1.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT1 %02d %s\n", NR, $0}'' || true'
-      - name: Screenshot 2
-        if: always()
-        run: 'test -f shots/shot2.jpg && base64 -i shots/shot2.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT2 %02d %s\n", NR, $0}'' || true'
-      - name: Screenshot 3
-        if: always()
-        run: 'test -f shots/shot3.jpg && base64 -i shots/shot3.jpg | tr -d "\n" | fold -w 24000 | awk ''{printf "::notice::SHOT3 %02d %s\n", NR, $0}'' || true'
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -86,3 +74,32 @@ jobs:
         with:
           name: PhotoFun-macOS
           path: PhotoFun.zip
+
+  # Publishes each screenshot as base64 chunks in annotations, so it can be read through the
+  # checks API. Annotations are capped at 4 KB each, 10 per level per step and 50 per job.
+  screenshots:
+    needs: build
+    if: always()
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        shot: [1, 2, 3]
+    env:
+      N: ${{ matrix.shot }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: screenshots
+          path: shots
+      - name: Encode
+        run: base64 -w0 "shots/shot$N.jpg" | fold -w 4000 > chunks.txt; wc -l chunks.txt
+      - name: Part 1
+        run: sed -n '1,10p' chunks.txt | awk -v n="$N" '{printf "::notice::SHOT%s %02d %s\n", n, NR, $0}'
+      - name: Part 2
+        run: sed -n '11,20p' chunks.txt | awk -v n="$N" '{printf "::notice::SHOT%s %02d %s\n", n, NR+10, $0}'
+      - name: Part 3
+        run: sed -n '21,30p' chunks.txt | awk -v n="$N" '{printf "::notice::SHOT%s %02d %s\n", n, NR+20, $0}'
+      - name: Part 4
+        run: sed -n '31,40p' chunks.txt | awk -v n="$N" '{printf "::notice::SHOT%s %02d %s\n", n, NR+30, $0}'
+      - name: Size check
+        run: 'test "$(wc -l < chunks.txt)" -le 40 || echo "::warning::SHOT$N truncated: $(wc -l < chunks.txt) chunks"'
