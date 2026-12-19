@@ -1,0 +1,237 @@
+import Foundation
+
+public enum BlendMode: String, CaseIterable, Codable {
+    case normal, multiply, screen, overlay, darken, lighten
+    case colorDodge, colorBurn, hardLight, softLight, difference, exclusion, add
+
+    public var displayName: String {
+        switch self {
+        case .normal: return "Normal"
+        case .multiply: return "Multiply"
+        case .screen: return "Screen"
+        case .overlay: return "Overlay"
+        case .darken: return "Darken"
+        case .lighten: return "Lighten"
+        case .colorDodge: return "Color Dodge"
+        case .colorBurn: return "Color Burn"
+        case .hardLight: return "Hard Light"
+        case .softLight: return "Soft Light"
+        case .difference: return "Difference"
+        case .exclusion: return "Exclusion"
+        case .add: return "Linear Dodge (Add)"
+        }
+    }
+
+    /// Separable blend function on normalised channel values (backdrop, source).
+    @inline(__always)
+    func apply(_ b: Float, _ s: Float) -> Float {
+        switch self {
+        case .normal: return s
+        case .multiply: return b * s
+        case .screen: return b + s - b * s
+        case .overlay: return b <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)
+        case .darken: return min(b, s)
+        case .lighten: return max(b, s)
+        case .colorDodge: return b <= 0 ? 0 : (s >= 1 ? 1 : min(1, b / (1 - s)))
+        case .colorBurn: return b >= 1 ? 1 : (s <= 0 ? 0 : 1 - min(1, (1 - b) / s))
+        case .hardLight: return s <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)
+        case .softLight:
+            if s <= 0.5 { return b - (1 - 2 * s) * b * (1 - b) }
+            let d: Float = b <= 0.25 ? ((16 * b - 12) * b + 4) * b : b.squareRoot()
+            return b + (2 * s - 1) * (d - b)
+        case .difference: return abs(b - s)
+        case .exclusion: return b + s - 2 * b * s
+        case .add: return min(1, b + s)
+        }
+    }
+}
+
+/// A non-destructive colour adjustment, used by adjustment layers.
+public struct Adjustment: Equatable, Codable {
+    public enum Kind: String, Codable, CaseIterable {
+        case brightnessContrast, levels, hueSaturation, colorBalance, threshold, posterize, invert, desaturate
+
+        public var displayName: String {
+            switch self {
+            case .brightnessContrast: return "Brightness/Contrast"
+            case .levels: return "Levels"
+            case .hueSaturation: return "Hue/Saturation"
+            case .colorBalance: return "Color Balance"
+            case .threshold: return "Threshold"
+            case .posterize: return "Posterize"
+            case .invert: return "Invert"
+            case .desaturate: return "Desaturate"
+            }
+        }
+    }
+
+    public var kind: Kind
+    public var values: [Double]
+
+    public init(kind: Kind, values: [Double] = []) {
+        self.kind = kind
+        self.values = values
+    }
+
+    public func apply(to bitmap: inout Bitmap) {
+        func v(_ i: Int, _ fallback: Double) -> Double { i < values.count ? values[i] : fallback }
+        switch kind {
+        case .brightnessContrast: bitmap.adjustBrightnessContrast(brightness: v(0, 0), contrast: v(1, 0))
+        case .levels: bitmap.adjustLevels(black: v(0, 0), white: v(1, 255), gamma: v(2, 1))
+        case .hueSaturation: bitmap.adjustHueSaturation(hue: v(0, 0), saturation: v(1, 0), lightness: v(2, 0))
+        case .colorBalance: bitmap.adjustColorBalance(red: v(0, 0), green: v(1, 0), blue: v(2, 0))
+        case .threshold: bitmap.threshold(level: v(0, 128))
+        case .posterize: bitmap.posterize(levels: Int(v(0, 4)))
+        case .invert: bitmap.invert()
+        case .desaturate: bitmap.desaturate()
+        }
+    }
+}
+
+public struct DropShadow: Equatable, Codable {
+    public var color = RGBA.black
+    public var opacity: Double = 0.6
+    /// Direction the shadow falls, in degrees clockwise from "to the right".
+    public var angle: Double = 45
+    public var distance: Double = 8
+    public var blur: Double = 6
+    public init() {}
+
+    var offset: (dx: Int, dy: Int) {
+        let rad = angle * Double.pi / 180
+        return (Int((cos(rad) * distance).rounded()), Int((sin(rad) * distance).rounded()))
+    }
+}
+
+public struct StrokeStyle: Equatable, Codable {
+    public var color = RGBA.black
+    public var size: Double = 3
+    public var opacity: Double = 1
+    public init() {}
+}
+
+public struct ColorOverlay: Equatable, Codable {
+    public var color = RGBA(r: 255, g: 0, b: 0)
+    public var opacity: Double = 1
+    public init() {}
+}
+
+/// Live effects rendered from a layer's shape every time it is composited.
+public struct LayerStyle: Equatable, Codable {
+    public var dropShadow: DropShadow?
+    public var stroke: StrokeStyle?
+    public var colorOverlay: ColorOverlay?
+    public init() {}
+
+    public var isEmpty: Bool { dropShadow == nil && stroke == nil && colorOverlay == nil }
+
+    /// How far outside the layer's own pixels the effects can reach.
+    public var margin: Int {
+        var m = 0
+        if let s = dropShadow { m = max(m, Int(s.distance.rounded(.up)) + Int((s.blur * 3).rounded(.up)) + 2) }
+        if let s = stroke { m = max(m, Int(s.size.rounded(.up)) + 2) }
+        return m
+    }
+}
+
+/// What a text layer was rendered from, so it can be edited again later.
+public struct TextContent: Equatable, Codable {
+    public var string: String
+    public var fontName: String?
+    public var fontSize: Double
+    public var color: RGBA
+    /// Top-left corner of the text block in canvas coordinates.
+    public var x: Double
+    public var y: Double
+
+    public init(string: String, fontName: String? = nil, fontSize: Double, color: RGBA, x: Double, y: Double) {
+        self.string = string; self.fontName = fontName; self.fontSize = fontSize
+        self.color = color; self.x = x; self.y = y
+    }
+}
+
+/// The whole of a layer's content when part of it has been moved off the canvas.
+public struct OffCanvasContent: Equatable {
+    public var bitmap: Bitmap
+    public var x: Int
+    public var y: Int
+}
+
+public struct Layer: Equatable {
+    public var name: String
+    /// Canvas-sized pixels. Editing them rasterises text and discards any off-canvas remainder.
+    public var bitmap: Bitmap {
+        didSet {
+            offCanvas = nil
+            text = nil
+        }
+    }
+    public var opacity: Double = 1
+    public var blendMode: BlendMode = .normal
+    public var visible: Bool = true
+    public var locked: Bool = false
+    /// Optional layer mask: 255 shows the layer, 0 hides it.
+    public var mask: Mask?
+    public var maskEnabled: Bool = true
+    /// When set this is an adjustment layer: it recolours everything below and has no pixels of its own.
+    public var adjustment: Adjustment?
+    public var style = LayerStyle()
+    public var text: TextContent?
+    /// Pixels the move tool pushed past the canvas edge; kept until the layer is edited.
+    public internal(set) var offCanvas: OffCanvasContent?
+
+    public init(name: String, bitmap: Bitmap) {
+        self.name = name
+        self.bitmap = bitmap
+    }
+
+    public var isAdjustment: Bool { adjustment != nil }
+    var activeMask: Mask? { maskEnabled ? mask : nil }
+
+    /// Moves the layer content by (dx, dy) onto a canvas of the given size (default: unchanged).
+    /// Pixels pushed past the edge are remembered and come back if the layer is moved again.
+    public func repositioned(dx: Int, dy: Int, canvasWidth: Int? = nil, canvasHeight: Int? = nil) -> Layer {
+        let w = canvasWidth ?? bitmap.width, h = canvasHeight ?? bitmap.height
+        if dx == 0 && dy == 0 && w == bitmap.width && h == bitmap.height { return self }
+        var source: OffCanvasContent
+        if let existing = offCanvas {
+            source = existing
+        } else if let box = bitmap.contentBounds() {
+            source = OffCanvasContent(bitmap: bitmap.cropped(to: box), x: box.x, y: box.y)
+        } else {
+            source = OffCanvasContent(bitmap: Bitmap(width: 0, height: 0), x: 0, y: 0)
+        }
+        source.x += dx
+        source.y += dy
+        var out = self
+        let savedText = text
+        out.bitmap = source.bitmap.cropped(to: IntRect(x: -source.x, y: -source.y, width: w, height: h))
+        let extent = IntRect(x: source.x, y: source.y, width: source.bitmap.width, height: source.bitmap.height)
+        if !extent.isEmpty && extent.intersection(IntRect(x: 0, y: 0, width: w, height: h)) != extent {
+            out.offCanvas = source
+        }
+        if var t = savedText {
+            t.x += Double(dx); t.y += Double(dy)
+            out.text = t
+        }
+        if let m = mask {
+            // Newly exposed mask area takes the mask's corner value, so a "reveal all" mask stays one.
+            let fill = m[0, 0]
+            if w == m.width && h == m.height {
+                out.mask = m.translated(dx: dx, dy: dy, fill: fill)
+            } else {
+                var grown = Mask(width: w, height: h, fill: fill)
+                for y in 0..<h {
+                    let sy = y - dy
+                    if sy < 0 || sy >= m.height { continue }
+                    for x in 0..<w {
+                        let sx = x - dx
+                        if sx >= 0 && sx < m.width { grown.data[y * w + x] = m.data[sy * m.width + sx] }
+                    }
+                }
+                out.mask = grown
+            }
+        }
+        return out
+    }
+}

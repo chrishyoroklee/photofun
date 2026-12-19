@@ -207,9 +207,9 @@ public struct Mask: Equatable {
         return out
     }
 
-    public func translated(dx: Int, dy: Int) -> Mask {
+    public func translated(dx: Int, dy: Int, fill: UInt8 = 0) -> Mask {
         if dx == 0 && dy == 0 { return self }
-        var out = Mask(width: width, height: height)
+        var out = Mask(width: width, height: height, fill: fill)
         for y in 0..<height {
             let sy = y - dy
             if sy < 0 || sy >= height { continue }
@@ -323,5 +323,62 @@ extension Bitmap {
             }
         }
         return mask
+    }
+}
+
+// MARK: Bitmap bridging (layer masks are painted with the ordinary bitmap tools)
+
+extension Mask {
+    /// Opaque greyscale image of the mask: white reveals, black hides.
+    public var bitmap: Bitmap {
+        var out = Bitmap(width: width, height: height)
+        let n = width * height
+        out.data.withUnsafeMutableBufferPointer { p in
+            data.withUnsafeBufferPointer { m in
+                for i in 0..<n {
+                    p[i * 4] = m[i]; p[i * 4 + 1] = m[i]; p[i * 4 + 2] = m[i]; p[i * 4 + 3] = 255
+                }
+            }
+        }
+        return out
+    }
+
+    /// Mask from the luminance of an image; transparent pixels count as black.
+    public init(bitmap: Bitmap) {
+        self.init(width: bitmap.width, height: bitmap.height)
+        assign(from: bitmap, rect: IntRect(x: 0, y: 0, width: bitmap.width, height: bitmap.height))
+    }
+
+    /// Updates part of the mask from the luminance of a same-sized image.
+    public mutating func assign(from bitmap: Bitmap, rect: IntRect) {
+        precondition(bitmap.width == width && bitmap.height == height, "mask size mismatch")
+        let r = rect.intersection(IntRect(x: 0, y: 0, width: width, height: height))
+        let w = width
+        data.withUnsafeMutableBufferPointer { m in
+            bitmap.data.withUnsafeBufferPointer { p in
+                for y in r.y..<r.maxY {
+                    for x in r.x..<r.maxX {
+                        let i = y * w + x
+                        let lum = (Int(p[i * 4]) * 77 + Int(p[i * 4 + 1]) * 150 + Int(p[i * 4 + 2]) * 29 + 128) >> 8
+                        m[i] = UInt8((lum * Int(p[i * 4 + 3]) + 127) / 255)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs a geometric bitmap operation (flip, rotate, resize, crop) on the mask.
+    /// Areas the operation leaves empty become 0.
+    public func mapped(_ f: (Bitmap) -> Bitmap) -> Mask {
+        var carrier = Bitmap(width: width, height: height)
+        let n = width * height
+        for i in 0..<n {
+            carrier.data[i * 4] = 255; carrier.data[i * 4 + 1] = 255; carrier.data[i * 4 + 2] = 255
+            carrier.data[i * 4 + 3] = data[i]
+        }
+        let result = f(carrier)
+        var out = Mask(width: result.width, height: result.height)
+        for i in 0..<(result.width * result.height) { out.data[i] = result.data[i * 4 + 3] }
+        return out
     }
 }

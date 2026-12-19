@@ -1,65 +1,5 @@
 import Foundation
 
-public enum BlendMode: String, CaseIterable, Codable {
-    case normal, multiply, screen, overlay, darken, lighten
-    case colorDodge, colorBurn, hardLight, softLight, difference, exclusion, add
-
-    public var displayName: String {
-        switch self {
-        case .normal: return "Normal"
-        case .multiply: return "Multiply"
-        case .screen: return "Screen"
-        case .overlay: return "Overlay"
-        case .darken: return "Darken"
-        case .lighten: return "Lighten"
-        case .colorDodge: return "Color Dodge"
-        case .colorBurn: return "Color Burn"
-        case .hardLight: return "Hard Light"
-        case .softLight: return "Soft Light"
-        case .difference: return "Difference"
-        case .exclusion: return "Exclusion"
-        case .add: return "Linear Dodge (Add)"
-        }
-    }
-
-    /// Separable blend function on normalised channel values (backdrop, source).
-    @inline(__always)
-    func apply(_ b: Float, _ s: Float) -> Float {
-        switch self {
-        case .normal: return s
-        case .multiply: return b * s
-        case .screen: return b + s - b * s
-        case .overlay: return b <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)
-        case .darken: return min(b, s)
-        case .lighten: return max(b, s)
-        case .colorDodge: return b <= 0 ? 0 : (s >= 1 ? 1 : min(1, b / (1 - s)))
-        case .colorBurn: return b >= 1 ? 1 : (s <= 0 ? 0 : 1 - min(1, (1 - b) / s))
-        case .hardLight: return s <= 0.5 ? 2 * b * s : 1 - 2 * (1 - b) * (1 - s)
-        case .softLight:
-            if s <= 0.5 { return b - (1 - 2 * s) * b * (1 - b) }
-            let d: Float = b <= 0.25 ? ((16 * b - 12) * b + 4) * b : b.squareRoot()
-            return b + (2 * s - 1) * (d - b)
-        case .difference: return abs(b - s)
-        case .exclusion: return b + s - 2 * b * s
-        case .add: return min(1, b + s)
-        }
-    }
-}
-
-public struct Layer: Equatable {
-    public var name: String
-    public var bitmap: Bitmap
-    public var opacity: Double = 1
-    public var blendMode: BlendMode = .normal
-    public var visible: Bool = true
-    public var locked: Bool = false
-
-    public init(name: String, bitmap: Bitmap) {
-        self.name = name
-        self.bitmap = bitmap
-    }
-}
-
 public enum CanvasAnchor {
     case topLeft, top, topRight, left, center, right, bottomLeft, bottom, bottomRight
 
@@ -141,7 +81,7 @@ public struct Document: Equatable {
             }
         }
         for layer in layers where layer.visible && layer.opacity > 0 {
-            Document.blend(layer.bitmap, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode)
+            Document.render(layer, onto: &out, rect: r)
         }
     }
 
@@ -151,34 +91,93 @@ public struct Document: Equatable {
         return out
     }
 
-    static func blend(_ src: Bitmap, onto dst: inout Bitmap, rect r: IntRect, opacity: Double, mode: BlendMode) {
+    /// The region of the composite that must be redrawn when `rect` of a layer's pixels change
+    /// (layer effects such as shadows reach beyond the pixels themselves).
+    public func affectedRect(forChange rect: IntRect, inLayer index: Int) -> IntRect {
+        guard layers.indices.contains(index) else { return rect.intersection(bounds) }
+        let m = layers[index].style.margin
+        return rect.insetBy(-m).intersection(bounds)
+    }
+
+    /// Draws one layer (pixels, mask, effects, or adjustment) onto `out` within `r`.
+    static func render(_ layer: Layer, onto out: inout Bitmap, rect r: IntRect) {
+        if let adjustment = layer.adjustment {
+            applyAdjustment(adjustment, to: &out, rect: r, opacity: layer.opacity, mask: layer.activeMask)
+            return
+        }
+        if layer.style.isEmpty {
+            blend(layer.bitmap, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode, mask: layer.activeMask)
+        } else {
+            renderStyled(layer, onto: &out, rect: r)
+        }
+    }
+
+    /// Blends `src` onto `dst` within `r`. `src` may be a smaller bitmap whose top-left sits at `origin`.
+    static func blend(_ src: Bitmap, origin: (x: Int, y: Int) = (0, 0), onto dst: inout Bitmap, rect r: IntRect,
+                      opacity: Double, mode: BlendMode, mask: Mask? = nil) {
         let w = dst.width
+        let sw = src.width
         let op = Int((clamp01(opacity) * 255).rounded())
-        if op == 0 { return }
+        if op == 0 || r.isEmpty { return }
+        let srcRect = IntRect(x: origin.x, y: origin.y, width: src.width, height: src.height)
+        precondition(srcRect.intersection(r) == r, "blend rect outside the source")
         dst.data.withUnsafeMutableBufferPointer { d in
             let base = d.baseAddress!
             src.data.withUnsafeBufferPointer { s in
                 for y in r.y..<r.maxY {
                     var i = (y * w + r.x) * 4
-                    for _ in 0..<r.width {
-                        defer { i += 4 }
-                        var sa = Int(s[i + 3])
+                    var si = ((y - origin.y) * sw + (r.x - origin.x)) * 4
+                    for x in r.x..<r.maxX {
+                        defer { i += 4; si += 4 }
+                        var sa = Int(s[si + 3])
                         if sa == 0 { continue }
                         if op != 255 { sa = (sa * op + 127) / 255 }
+                        if let m = mask {
+                            sa = (sa * Int(m.data[y * w + x]) + 127) / 255
+                            if sa == 0 { continue }
+                        }
                         let da = Int(d[i + 3])
                         if mode == .normal || da == 0 {
-                            blendNormal(base + i, Int(s[i]), Int(s[i + 1]), Int(s[i + 2]), sa)
+                            blendNormal(base + i, Int(s[si]), Int(s[si + 1]), Int(s[si + 2]), sa)
                             continue
                         }
                         let fa = Float(sa) / 255, ba = Float(da) / 255
                         let outA = fa + ba * (1 - fa)
                         let wSrc = (1 - ba) * fa, wBoth = ba * fa, wDst = (1 - fa) * ba
                         for c in 0..<3 {
-                            let cs = Float(s[i + c]) / 255, cb = Float(d[i + c]) / 255
+                            let cs = Float(s[si + c]) / 255, cb = Float(d[i + c]) / 255
                             let v = (wSrc * cs + wBoth * mode.apply(cb, cs) + wDst * cb) / outA
                             d[i + c] = clampByte(v * 255)
                         }
                         d[i + 3] = clampByte(outA * 255)
+                    }
+                }
+            }
+        }
+    }
+
+    /// Recolours what has been composited so far (adjustment layers).
+    static func applyAdjustment(_ adjustment: Adjustment, to out: inout Bitmap, rect r: IntRect, opacity: Double, mask: Mask?) {
+        var region = out.cropped(to: r)
+        adjustment.apply(to: &region)
+        let w = out.width
+        let op = Int((clamp01(opacity) * 255).rounded())
+        if op == 0 { return }
+        out.data.withUnsafeMutableBufferPointer { o in
+            region.data.withUnsafeBufferPointer { a in
+                for y in r.y..<r.maxY {
+                    for x in r.x..<r.maxX {
+                        let i = (y * w + x) * 4
+                        if o[i + 3] == 0 { continue }
+                        var weight: Int = op
+                        if let m = mask { weight = (weight * Int(m.data[y * w + x]) + 127) / 255 }
+                        if weight == 0 { continue }
+                        let ai: Int = ((y - r.y) * r.width + (x - r.x)) * 4
+                        for c in 0..<3 {
+                            let from: Int = Int(o[i + c]) * (255 - weight)
+                            let to: Int = Int(a[ai + c]) * weight
+                            o[i + c] = UInt8((from + to + 127) / 255)
+                        }
                     }
                 }
             }
@@ -231,24 +230,46 @@ public struct Document: Equatable {
         return true
     }
 
-    /// Merges the layer at `index` into the one below it.
+    /// Merges the layer at `index` into the one below it, baking masks, effects and adjustments.
     @discardableResult
     public mutating func mergeDown(at index: Int) -> Bool {
-        guard index > 0, layers.indices.contains(index) else { return false }
+        guard index > 0, layers.indices.contains(index), !layers[index - 1].isAdjustment else { return false }
         let upper = layers[index]
         var lower = layers[index - 1]
-        // Bake the lower layer's opacity so the merged result looks the same at 100%.
         var baked = Bitmap(width: width, height: height)
-        Document.blend(lower.bitmap, onto: &baked, rect: bounds, opacity: lower.opacity, mode: .normal)
-        if upper.visible {
-            Document.blend(upper.bitmap, onto: &baked, rect: bounds, opacity: upper.opacity, mode: upper.blendMode)
-        }
+        var lowerNormal = lower
+        lowerNormal.blendMode = .normal
+        Document.render(lowerNormal, onto: &baked, rect: bounds)
+        if upper.visible { Document.render(upper, onto: &baked, rect: bounds) }
         lower.bitmap = baked
         lower.opacity = 1
+        lower.mask = nil
+        lower.style = LayerStyle()
         layers[index - 1] = lower
         layers.remove(at: index)
         activeIndex = index - 1
         return true
+    }
+
+    /// Replaces a layer's mask, effects and text with plain pixels that look the same.
+    public mutating func rasterizeLayer(at index: Int) {
+        guard layers.indices.contains(index), !layers[index].isAdjustment else { return }
+        var source = layers[index]
+        source.opacity = 1
+        source.blendMode = .normal
+        var baked = Bitmap(width: width, height: height)
+        Document.render(source, onto: &baked, rect: bounds)
+        layers[index].bitmap = baked
+        layers[index].mask = nil
+        layers[index].style = LayerStyle()
+    }
+
+    /// Adds an adjustment layer above the active layer.
+    @discardableResult
+    public mutating func addAdjustmentLayer(_ adjustment: Adjustment) -> Int {
+        let index = addLayer(name: adjustment.kind.displayName)
+        layers[index].adjustment = adjustment
+        return index
     }
 
     public mutating func flatten() {
@@ -267,7 +288,10 @@ public struct Document: Equatable {
     // MARK: Whole-canvas geometry
 
     private mutating func mapLayers(newWidth: Int, newHeight: Int, _ f: (Bitmap) -> Bitmap) {
-        for i in layers.indices { layers[i].bitmap = f(layers[i].bitmap) }
+        for i in layers.indices {
+            layers[i].bitmap = f(layers[i].bitmap)
+            if let m = layers[i].mask { layers[i].mask = m.mapped(f) }
+        }
         width = newWidth; height = newHeight
         selection = nil
     }
@@ -294,13 +318,17 @@ public struct Document: Equatable {
         mapLayers(newWidth: r.width, newHeight: r.height) { $0.cropped(to: r) }
     }
 
-    /// Changes the canvas without resampling ("Canvas Size").
+    /// Changes the canvas without resampling ("Canvas Size"). Pixels previously moved off the
+    /// canvas reappear if the new canvas covers them.
     public mutating func resizeCanvas(width nw: Int, height nh: Int, anchor: CanvasAnchor = .center) {
         let nw = max(1, nw), nh = max(1, nh)
         let (fx, fy) = anchor.fractions
         let ox = Int((Double(nw - width) * fx).rounded()), oy = Int((Double(nh - height) * fy).rounded())
-        let rect = IntRect(x: -ox, y: -oy, width: nw, height: nh)
-        mapLayers(newWidth: nw, newHeight: nh) { $0.cropped(to: rect) }
+        for i in layers.indices {
+            layers[i] = layers[i].repositioned(dx: ox, dy: oy, canvasWidth: nw, canvasHeight: nh)
+        }
+        width = nw; height = nh
+        selection = nil
     }
 
     // MARK: Editing helpers
@@ -312,6 +340,16 @@ public struct Document: Equatable {
         body(&result)
         precondition(result.width == width && result.height == height, "operation changed the layer size")
         layers[activeIndex].bitmap = Bitmap.mix(original: original, result: result, mask: effectiveSelection)
+    }
+
+    /// Runs a pixel operation on the active layer's mask (as a greyscale image), limited to the selection.
+    public mutating func modifyActiveMask(_ body: (inout Bitmap) -> Void) {
+        guard let mask = layers[activeIndex].mask else { return }
+        let original = mask.bitmap
+        var result = original
+        body(&result)
+        precondition(result.width == width && result.height == height, "operation changed the mask size")
+        layers[activeIndex].mask = Mask(bitmap: Bitmap.mix(original: original, result: result, mask: effectiveSelection))
     }
 
     /// Copies the selected part of the active layer (or of all layers merged) trimmed to its bounds.
@@ -338,30 +376,9 @@ public struct Document: Equatable {
     public func sampleColor(x: Int, y: Int, activeLayerOnly: Bool = false) -> RGBA {
         if activeLayerOnly { return activeLayer.bitmap[x, y] }
         guard bounds.contains(x: x, y: y) else { return .clear }
-        var out = RGBA.clear
-        withUnsafeMutablePointer(to: &out) { ptr in
-            ptr.withMemoryRebound(to: UInt8.self, capacity: 4) { px in
-                for layer in layers where layer.visible && layer.opacity > 0 {
-                    let c = layer.bitmap[x, y]
-                    let sa = Int((Double(c.a) * clamp01(layer.opacity)).rounded())
-                    if sa == 0 { continue }
-                    if layer.blendMode == .normal || px[3] == 0 {
-                        blendNormal(px, Int(c.r), Int(c.g), Int(c.b), sa)
-                    } else {
-                        let fa = Float(sa) / 255, ba = Float(px[3]) / 255
-                        let outA = fa + ba * (1 - fa)
-                        let src = [Float(c.r) / 255, Float(c.g) / 255, Float(c.b) / 255]
-                        for k in 0..<3 {
-                            let cb = Float(px[k]) / 255
-                            let v = ((1 - ba) * fa * src[k] + ba * fa * layer.blendMode.apply(cb, src[k]) + (1 - fa) * ba * cb) / outA
-                            px[k] = clampByte(v * 255)
-                        }
-                        px[3] = clampByte(outA * 255)
-                    }
-                }
-            }
-        }
-        return out
+        var out = Bitmap(width: width, height: height)
+        composite(into: &out, rect: IntRect(x: x, y: y, width: 1, height: 1))
+        return out[x, y]
     }
 }
 
