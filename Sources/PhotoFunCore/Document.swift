@@ -125,10 +125,12 @@ public struct Document: Equatable {
         if op == 0 || r.isEmpty { return }
         let srcRect = IntRect(x: origin.x, y: origin.y, width: src.width, height: src.height)
         precondition(srcRect.intersection(r) == r, "blend rect outside the source")
-        dst.data.withUnsafeMutableBufferPointer { d in
-            let base = d.baseAddress!
+        dst.data.withUnsafeMutableBufferPointer { dp in
+            let base = dp.baseAddress!
+            let d = SharedBuffer(base: base)
             src.data.withUnsafeBufferPointer { s in
-                for y in r.y..<r.maxY {
+                parallelRanges(r.height, workPerItem: r.width * 4) { rows in
+                for y in (r.y + rows.lowerBound)..<(r.y + rows.upperBound) {
                     var i = (y * w + r.x) * 4
                     var si = ((y - origin.y) * sw + (r.x - origin.x)) * 4
                     for x in r.x..<r.maxX {
@@ -155,6 +157,7 @@ public struct Document: Equatable {
                         }
                         d[i + 3] = clampByte(outA * 255)
                     }
+                }
                 }
             }
         }

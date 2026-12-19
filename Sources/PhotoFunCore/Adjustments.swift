@@ -6,11 +6,14 @@ extension Bitmap {
     public mutating func applyLUT(r: [UInt8], g: [UInt8], b: [UInt8]) {
         precondition(r.count == 256 && g.count == 256 && b.count == 256)
         let n = width * height
-        data.withUnsafeMutableBufferPointer { p in
-            for i in 0..<n where p[i * 4 + 3] != 0 {
-                p[i * 4] = r[Int(p[i * 4])]
-                p[i * 4 + 1] = g[Int(p[i * 4 + 1])]
-                p[i * 4 + 2] = b[Int(p[i * 4 + 2])]
+        data.withUnsafeMutableBufferPointer { pp in
+            let p = SharedBuffer(base: pp.baseAddress!)
+            parallelRanges(n, workPerItem: 3) { range in
+                for i in range where p[i * 4 + 3] != 0 {
+                    p[i * 4] = r[Int(p[i * 4])]
+                    p[i * 4 + 1] = g[Int(p[i * 4 + 1])]
+                    p[i * 4 + 2] = b[Int(p[i * 4 + 2])]
+                }
             }
         }
     }

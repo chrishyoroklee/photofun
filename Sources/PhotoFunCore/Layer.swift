@@ -202,15 +202,29 @@ public struct OffCanvasContent: Equatable {
 
 public struct Layer: Equatable {
     public var name: String
-    /// Canvas-sized pixels. Editing them rasterises text and discards any off-canvas remainder.
+    private var pixels: Bitmap
+    /// Canvas-sized pixels. Editing them rasterises text, shapes and placed images, and discards
+    /// any off-canvas remainder.
     public var bitmap: Bitmap {
-        didSet {
-            offCanvas = nil
-            text = nil
-            shape = nil
-            smart = nil
+        get { pixels }
+        // Modified in place: an observer here would copy the whole bitmap on every brush update.
+        _modify {
+            yield &pixels
+            contentEdited()
+        }
+        set {
+            pixels = newValue
+            contentEdited()
         }
     }
+
+    private mutating func contentEdited() {
+        if offCanvas != nil { offCanvas = nil }
+        if text != nil { text = nil }
+        if shape != nil { shape = nil }
+        if smart != nil { smart = nil }
+    }
+
     /// Unique within a document (assigned by the document).
     public internal(set) var id: Int = 0
     /// The group this layer belongs to. A group's members sit directly below its header layer.
@@ -238,7 +252,7 @@ public struct Layer: Equatable {
 
     public init(name: String, bitmap: Bitmap) {
         self.name = name
-        self.bitmap = bitmap
+        self.pixels = bitmap
     }
 
     public var isAdjustment: Bool { adjustment != nil }

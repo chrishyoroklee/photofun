@@ -1,4 +1,5 @@
 import Foundation
+import Dispatch
 
 /// Integer rectangle in document pixel coordinates.
 public struct IntRect: Equatable {
@@ -57,36 +58,73 @@ public struct IntRect: Equatable {
 @inline(__always) func clamp01(_ v: Float) -> Float { v < 0 ? 0 : (v > 1 ? 1 : v) }
 @inline(__always) func clamp01(_ v: Double) -> Double { v < 0 ? 0 : (v > 1 ? 1 : v) }
 
+/// Runs `body` over 0..<count split into contiguous ranges, on several cores when the job is
+/// big enough to be worth it. The ranges never overlap, so writers to disjoint rows are safe.
+func parallelRanges(_ count: Int, workPerItem: Int = 1, _ body: (Range<Int>) -> Void) {
+    let cores = ProcessInfo.processInfo.activeProcessorCount
+    if count <= 0 { return }
+    if cores < 2 || count < 2 || count * max(1, workPerItem) < 200_000 {
+        body(0..<count)
+        return
+    }
+    let chunks = min(count, cores * 2)
+    let size = (count + chunks - 1) / chunks
+    withoutActuallyEscaping(body) { escaping in
+        DispatchQueue.concurrentPerform(iterations: chunks) { k in
+            let lo = k * size, hi = min(count, lo + size)
+            if lo < hi { escaping(lo..<hi) }
+        }
+    }
+}
+
+/// Lets a buffer be written from several threads at once (each to its own rows).
+struct SharedBuffer<T>: @unchecked Sendable {
+    let base: UnsafeMutablePointer<T>
+    @inline(__always) subscript(i: Int) -> T {
+        get { base[i] }
+        nonmutating set { base[i] = newValue }
+    }
+}
+
 /// Box-blurs an interleaved float buffer in place (edge-clamped). Used for gaussian approximation.
 func boxBlur(_ buf: inout [Float], width w: Int, height h: Int, channels c: Int, radius r: Int) {
     if r <= 0 || w == 0 || h == 0 { return }
     var tmp = [Float](repeating: 0, count: buf.count)
     let norm = 1 / Float(2 * r + 1)
-    buf.withUnsafeMutableBufferPointer { b in
-        tmp.withUnsafeMutableBufferPointer { t in
+    buf.withUnsafeMutableBufferPointer { bp in
+        tmp.withUnsafeMutableBufferPointer { tp in
+            let b = SharedBuffer(base: bp.baseAddress!), t = SharedBuffer(base: tp.baseAddress!)
             // Horizontal: b -> t
-            for y in 0..<h {
-                let row = y * w * c
-                for ch in 0..<c {
-                    var sum: Float = 0
-                    for i in -r...r { sum += b[row + min(w - 1, max(0, i)) * c + ch] }
-                    for x in 0..<w {
-                        t[row + x * c + ch] = sum * norm
-                        let add = min(w - 1, x + r + 1), sub = max(0, x - r)
-                        sum += b[row + add * c + ch] - b[row + sub * c + ch]
+            parallelRanges(h, workPerItem: w * c) { rows in
+                for y in rows {
+                    let row = y * w * c
+                    for ch in 0..<c {
+                        var sum: Float = 0
+                        for i in -r...r { sum += b[row + min(w - 1, max(0, i)) * c + ch] }
+                        for x in 0..<w {
+                            t[row + x * c + ch] = sum * norm
+                            let add = min(w - 1, x + r + 1), sub = max(0, x - r)
+                            sum += b[row + add * c + ch] - b[row + sub * c + ch]
+                        }
                     }
                 }
             }
-            // Vertical: t -> b
-            for x in 0..<w {
-                for ch in 0..<c {
-                    let col = x * c + ch
-                    var sum: Float = 0
-                    for i in -r...r { sum += t[min(h - 1, max(0, i)) * w * c + col] }
-                    for y in 0..<h {
-                        b[y * w * c + col] = sum * norm
-                        let add = min(h - 1, y + r + 1), sub = max(0, y - r)
-                        sum += t[add * w * c + col] - t[sub * w * c + col]
+            // Vertical: t -> b, a band of columns at a time, walking down the rows so memory is
+            // read in order.
+            let stride = w * c
+            parallelRanges(stride, workPerItem: h) { cols in
+                var sums = [Float](repeating: 0, count: cols.count)
+                for i in -r...r {
+                    let row = min(h - 1, max(0, i)) * stride
+                    for k in 0..<cols.count { sums[k] += t[row + cols.lowerBound + k] }
+                }
+                for y in 0..<h {
+                    let out = y * stride + cols.lowerBound
+                    let add = min(h - 1, y + r + 1) * stride + cols.lowerBound
+                    let sub = max(0, y - r) * stride + cols.lowerBound
+                    for k in 0..<cols.count {
+                        b[out + k] = sums[k] * norm
+                        sums[k] += t[add + k] - t[sub + k]
                     }
                 }
             }

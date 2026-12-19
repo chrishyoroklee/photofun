@@ -264,13 +264,16 @@ public struct Bitmap: Equatable {
         var out = [Float](repeating: 0, count: data.count)
         let n = width * height
         data.withUnsafeBufferPointer { p in
-            out.withUnsafeMutableBufferPointer { o in
-                for i in 0..<n {
-                    let a = Float(p[i * 4 + 3]) / 255
-                    o[i * 4] = Float(p[i * 4]) * a
-                    o[i * 4 + 1] = Float(p[i * 4 + 1]) * a
-                    o[i * 4 + 2] = Float(p[i * 4 + 2]) * a
-                    o[i * 4 + 3] = Float(p[i * 4 + 3])
+            out.withUnsafeMutableBufferPointer { op in
+                let o = SharedBuffer(base: op.baseAddress!)
+                parallelRanges(n, workPerItem: 4) { range in
+                    for i in range {
+                        let a = Float(p[i * 4 + 3]) / 255
+                        o[i * 4] = Float(p[i * 4]) * a
+                        o[i * 4 + 1] = Float(p[i * 4 + 1]) * a
+                        o[i * 4 + 2] = Float(p[i * 4 + 2]) * a
+                        o[i * 4 + 3] = Float(p[i * 4 + 3])
+                    }
                 }
             }
         }
@@ -280,16 +283,19 @@ public struct Bitmap: Equatable {
     init(premultiplied f: [Float], width: Int, height: Int) {
         self.init(width: width, height: height)
         let n = width * height
-        data.withUnsafeMutableBufferPointer { p in
+        data.withUnsafeMutableBufferPointer { pp in
             f.withUnsafeBufferPointer { s in
-                for i in 0..<n {
-                    let a = s[i * 4 + 3]
-                    if a < 0.5 { continue }
-                    let inv = 255 / a
-                    p[i * 4] = clampByte(s[i * 4] * inv)
-                    p[i * 4 + 1] = clampByte(s[i * 4 + 1] * inv)
-                    p[i * 4 + 2] = clampByte(s[i * 4 + 2] * inv)
-                    p[i * 4 + 3] = clampByte(a)
+                let p = SharedBuffer(base: pp.baseAddress!)
+                parallelRanges(n, workPerItem: 4) { range in
+                    for i in range {
+                        let a = s[i * 4 + 3]
+                        if a < 0.5 { continue }
+                        let inv = 255 / a
+                        p[i * 4] = clampByte(s[i * 4] * inv)
+                        p[i * 4 + 1] = clampByte(s[i * 4 + 1] * inv)
+                        p[i * 4 + 2] = clampByte(s[i * 4 + 2] * inv)
+                        p[i * 4 + 3] = clampByte(a)
+                    }
                 }
             }
         }

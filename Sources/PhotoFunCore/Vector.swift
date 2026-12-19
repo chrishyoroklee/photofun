@@ -194,8 +194,10 @@ extension Bitmap {
         var out = Bitmap(width: w, height: h)
         if box.isEmpty { return out }
         source.data.withUnsafeBufferPointer { s in
-            out.data.withUnsafeMutableBufferPointer { o in
-                for y in box.y..<box.maxY {
+            out.data.withUnsafeMutableBufferPointer { op in
+                let o = SharedBuffer(base: op.baseAddress!)
+                parallelRanges(box.height, workPerItem: box.width * 8) { rows in
+                for y in (box.y + rows.lowerBound)..<(box.y + rows.upperBound) {
                     for x in box.x..<box.maxX {
                         let p = inv.apply(Double(x) + 0.5, Double(y) + 0.5)
                         let sx = p.x - 0.5, sy = p.y - 0.5
@@ -218,6 +220,7 @@ extension Bitmap {
                         o[di] = clampByte(r / a); o[di + 1] = clampByte(g / a); o[di + 2] = clampByte(b / a)
                         o[di + 3] = clampByte(a)
                     }
+                }
                 }
             }
         }
