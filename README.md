@@ -23,12 +23,12 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
   merge down, merge visible, flatten.
 - **Layer masks** — add (reveal all, hide all, from selection), paint on the mask by clicking its
   thumbnail, disable, invert, apply, delete, load as selection.
-- **Adjustment layers** — any adjustment as a non-destructive layer with its own mask; double-click
-  to change its settings.
+- **Adjustment layers** — any adjustment as a non-destructive layer with its own mask; Layer ▸ Edit
+  Adjustment… changes its settings.
 - **Layer styles** — drop shadow, stroke and colour overlay (Layer ▸ Layer Style…), live and
   re-editable.
-- **Editable text** — text layers keep their string, font, size and colour; double-click the
-  layer or use Layer ▸ Edit Text…. Painting on a text layer rasterises it.
+- **Editable text** — text layers keep their string, font, size and colour; Layer ▸ Edit
+  Text… changes them. Painting on a text layer rasterises it.
 - **Painting** — brush (size, hardness, opacity), pencil, eraser, clone stamp, paint bucket,
   linear and radial gradients, rectangle / ellipse / line shapes, text.
 - **Selections** — rectangular and elliptical marquee, lasso, magic wand; add / subtract /
