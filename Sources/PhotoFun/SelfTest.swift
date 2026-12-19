@@ -803,7 +803,7 @@ enum SelfTest {
         controller.distribute(horizontally: true)
         let doc = model.document
         let centres = doc.siblings(of: doc.activeIndex).compactMap { i -> Double? in
-            guard !doc.layers[i].locked, let b = doc.contentBounds(at: i) else { return nil }
+            guard !doc.layers[i].locked, let b = doc.contentBounds(at: i), b != doc.bounds else { return nil }
             return Double(b.x) + Double(b.width) / 2
         }.sorted()
         var even = centres.count >= 3
@@ -812,6 +812,7 @@ enum SelfTest {
             for i in 1..<centres.count where abs(centres[i] - centres[i - 1] - step) > 1.5 { even = false }
         }
         check(even && lastStep() == "Distribute Horizontally", "distribute spaces the layers evenly (\(centres))")
+        check(doc.contentBounds(at: 0) == doc.bounds, "distribute leaves the background where it is")
 
         // Rich text: mixed colours, wrapping, alignment.
         let rich = NSMutableAttributedString(string: "Red ", attributes: [
@@ -950,24 +951,35 @@ enum SelfTest {
         // RAW development (best effort: a synthetic linear DNG; real camera files are not available here).
         check(ImageCodec.isRAW(URL(fileURLWithPath: "/tmp/a.dng")) && ImageCodec.isRAW(URL(fileURLWithPath: "/tmp/a.CR2"))
               && !ImageCodec.isRAW(checkerURL), "RAW files are recognised by type")
-        let dng = dir.appendingPathComponent("synthetic.dng")
+        // A Bayer DNG made by scripts/make-dng.py when available, otherwise a hand-written linear one.
+        var dng = dir.appendingPathComponent("synthetic.dng")
         try? syntheticDNG(width: 64, height: 48).write(to: dng)
+        if let sample = ProcessInfo.processInfo.environment["PHOTOFUN_RAW_SAMPLE"], FileManager.default.fileExists(atPath: sample) {
+            dng = URL(fileURLWithPath: sample)
+        }
         if let developed = ImageCodec.developRAW(dng) {
-            let left = developed[4, 10], right = developed[59, 10]
-            check(developed.width == 64 && developed.height == 48 && Int(right.r) > Int(left.r) + 40,
-                  "a DNG is developed through the RAW pipeline (\(developed.width)×\(developed.height), \(left.r) → \(right.r))")
+            let w = developed.width, h = developed.height
+            let left = developed[w / 10, h / 4], right = developed[w * 9 / 10, h / 4]
+            check(w >= 48 && h >= 32 && Int(right.r) > Int(left.r) + 40,
+                  "a DNG is developed through the RAW pipeline (\(w)×\(h), \(left.r) → \(right.r))")
             var brighter = RawSettings()
             brighter.exposure = 1
             if let pushed = ImageCodec.developRAW(dng, settings: brighter) {
-                check(Int(pushed[30, 10].r) > Int(developed[30, 10].r) + 10, "RAW exposure setting changes the development")
+                check(Int(pushed[w / 3, h / 4].r) > Int(developed[w / 3, h / 4].r) + 10, "RAW exposure setting changes the development")
             } else {
                 check(false, "RAW development with settings")
+            }
+            if let preview = ImageCodec.developRAW(dng, maxSide: 64) {
+                check(max(preview.width, preview.height) <= 70, "RAW preview is developed at reduced size (\(preview.width)×\(preview.height))")
+            } else {
+                check(false, "RAW preview development")
             }
             check(ImageCodec.rawWhiteBalance(dng) != nil, "RAW white balance is readable")
             let rawDialog = RawDialog(url: dng)
             check(rawDialog.makeView().frame.width > 0, "RAW dialog builds")
+            print("ok    RAW sample used: \(dng.lastPathComponent)")
         } else {
-            print("skip  the synthetic DNG was not accepted by the system RAW engine; RAW development is untested")
+            print("skip  no DNG was accepted by the system RAW engine; RAW development is untested")
         }
 
         // Dialog views, rendered offscreen for inspection.

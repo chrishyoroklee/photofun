@@ -49,7 +49,11 @@ extension EditorWindowController {
 
     func distribute(horizontally: Bool) {
         let doc = model.document
-        let siblings = doc.siblings(of: doc.activeIndex).filter { !doc.layers[$0].locked && doc.contentBounds(at: $0) != nil }
+        // Locked layers stay put, and so does anything that fills the canvas (a background has nowhere to go).
+        let siblings = doc.siblings(of: doc.activeIndex).filter {
+            guard !doc.layers[$0].locked, let box = doc.contentBounds(at: $0) else { return false }
+            return box != doc.bounds
+        }
         guard siblings.count >= 3 else { NSSound.beep(); return }
         model.perform(horizontally ? "Distribute Horizontally" : "Distribute Vertically") {
             $0.distributeLayers(siblings, horizontally: horizontally)
