@@ -14,10 +14,10 @@ final class ClosureTextField: NSTextField {
         cell?.usesSingleLineMode = true
         self.onCommit = onCommit
         target = self
-        action = #selector(committed)
+        action = #selector(textCommitted)
     }
 
-    @objc private func committed() { onCommit?(stringValue) }
+    @objc private func textCommitted() { onCommit?(stringValue) }
 }
 
 // MARK: Layers

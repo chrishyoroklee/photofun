@@ -15,10 +15,10 @@ final class ClosureSlider: NSSlider {
         controlSize = .small
         self.onChange = onChange
         target = self
-        action = #selector(changed)
+        action = #selector(valueChanged)
     }
 
-    @objc private func changed() { onChange?(doubleValue) }
+    @objc private func valueChanged() { onChange?(doubleValue) }
 }
 
 final class ClosureButton: NSButton {
@@ -32,7 +32,7 @@ final class ClosureButton: NSButton {
         font = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
         self.onClick = onClick
         target = self
-        action = #selector(clicked)
+        action = #selector(buttonClicked)
     }
 
     convenience init(checkboxTitle: String, checked: Bool, onClick: @escaping () -> Void) {
@@ -44,10 +44,10 @@ final class ClosureButton: NSButton {
         state = checked ? .on : .off
         self.onClick = onClick
         target = self
-        action = #selector(clicked)
+        action = #selector(buttonClicked)
     }
 
-    @objc private func clicked() { onClick?() }
+    @objc private func buttonClicked() { onClick?() }
 }
 
 final class ClosurePopUp: NSPopUpButton {
@@ -61,10 +61,10 @@ final class ClosurePopUp: NSPopUpButton {
         if selected >= 0 && selected < items.count { selectItem(at: selected) }
         self.onSelect = onSelect
         target = self
-        action = #selector(selectedItem)
+        action = #selector(selectionChanged)
     }
 
-    @objc private func selectedItem() { onSelect?(indexOfSelectedItem) }
+    @objc private func selectionChanged() { onSelect?(indexOfSelectedItem) }
 }
 
 func makeLabel(_ text: String, size: CGFloat = NSFont.smallSystemFontSize, color: NSColor = .labelColor) -> NSTextField {
