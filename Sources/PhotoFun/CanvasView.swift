@@ -382,10 +382,23 @@ final class CanvasView: NSView {
             // Outline of what the move tool has hold of, so a click that picks a layer shows.
             if moveOrigin == nil, transform == nil, guideDrag == nil,
                let box = model.document.contentBounds(at: model.document.activeIndex) {
+                // A white halo keeps the line visible against content of any colour.
+                let frame = viewRect(box).insetBy(dx: -1.5, dy: -1.5)
                 ctx.saveGState()
+                ctx.setLineWidth(3)
+                ctx.setStrokeColor(CGColor(gray: 1, alpha: 0.9))
+                ctx.stroke(frame)
                 ctx.setLineWidth(1)
                 ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
-                ctx.stroke(viewRect(box).insetBy(dx: -0.5, dy: -0.5))
+                ctx.stroke(frame)
+                // Corner marks, as on a transform box.
+                for corner in [CGPoint(x: frame.minX, y: frame.minY), CGPoint(x: frame.maxX, y: frame.minY),
+                               CGPoint(x: frame.minX, y: frame.maxY), CGPoint(x: frame.maxX, y: frame.maxY)] {
+                    let mark = CGRect(x: corner.x - 3, y: corner.y - 3, width: 6, height: 6)
+                    ctx.setFillColor(CGColor(gray: 1, alpha: 1))
+                    ctx.fill(mark)
+                    ctx.stroke(mark)
+                }
                 ctx.restoreGState()
             }
         default:

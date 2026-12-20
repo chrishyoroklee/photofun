@@ -114,19 +114,24 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             b.toolTip = tip
             return b
         }
-        let deleteButton = button("Delete", "Delete Layer (Delete key)", #selector(EditorWindowController.requestDeleteLayer(_:)))
-        if let bin = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Layer") {
-            deleteButton.image = bin
-            deleteButton.imagePosition = .imageOnly
+        // Icon buttons, so the whole row fits the panel's width.
+        func iconButton(_ symbol: String, _ fallback: String, _ tip: String, _ selector: Selector) -> NSButton {
+            let b = button(fallback, tip, selector)
+            if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: tip) {
+                b.image = image
+                b.imagePosition = .imageOnly
+            }
+            b.setAccessibilityLabel(tip)
+            return b
         }
         let buttons = NSStackView(views: [
-            button("+", "New Layer", #selector(EditorWindowController.newLayer(_:))),
-            button("Grp", "Group Layer (wraps the selected layer in a group)", #selector(EditorWindowController.groupLayers(_:))),
-            button("Dup", "Duplicate Layer", #selector(EditorWindowController.duplicateLayer(_:))),
-            button("↑", "Move Layer Up", #selector(EditorWindowController.moveLayerUp(_:))),
-            button("↓", "Move Layer Down", #selector(EditorWindowController.moveLayerDown(_:))),
-            button("Merge", "Merge Down", #selector(EditorWindowController.mergeDown(_:))),
-            deleteButton,
+            iconButton("plus", "+", "New Layer", #selector(EditorWindowController.newLayer(_:))),
+            iconButton("folder", "Grp", "Group Layer (wraps the selected layer in a group)", #selector(EditorWindowController.groupLayers(_:))),
+            iconButton("plus.square.on.square", "Dup", "Duplicate Layer", #selector(EditorWindowController.duplicateLayer(_:))),
+            iconButton("arrow.up", "↑", "Move Layer Up", #selector(EditorWindowController.moveLayerUp(_:))),
+            iconButton("arrow.down", "↓", "Move Layer Down", #selector(EditorWindowController.moveLayerDown(_:))),
+            iconButton("arrow.down.to.line", "Mrg", "Merge Down", #selector(EditorWindowController.mergeDown(_:))),
+            iconButton("trash", "Del", "Delete Layer (Delete key)", #selector(EditorWindowController.requestDeleteLayer(_:))),
         ])
         buttons.spacing = 2
 
