@@ -52,6 +52,19 @@ final class CanvasView: NSView {
     /// Anchors of the path being drawn with the pen tool.
     private(set) var penAnchors = [PathAnchor]()
     private var penDragging = false
+    /// The anchor picked with the Edit Path tool.
+    private(set) var selectedAnchor: Int?
+    private enum PathDrag {
+        case anchor(Int)
+        case handle(Int, outgoing: Bool)
+    }
+    private var pathDrag: PathDrag?
+    private var pathEditChanged = false
+    /// Quick selection: the brushed seeds, what is being sampled, and the selection it started from.
+    private var quickSession: StrokeSession?
+    private var quickSource: Bitmap?
+    private var quickBase: Mask?
+    private var quickSubtract = false
 
     private var antsPhase: CGFloat = 0
     private var antsTimer: Timer?
@@ -122,6 +135,7 @@ final class CanvasView: NSView {
     func toolChanged() {
         commitFreeTransform()
         if model.tool != .pen { finishPenPath() }
+        if model.tool != .pathEdit { selectedAnchor = nil }
         if model.tool != .crop { pendingCrop = nil }
         window?.invalidateCursorRects(for: self)
         needsDisplay = true
@@ -206,6 +220,7 @@ final class CanvasView: NSView {
         drawGuides(ctx)
         drawSelectionOutline(ctx)
         drawPenOverlay(ctx)
+        drawPathEditOverlay(ctx)
         drawInteractionOverlay(ctx)
         drawTransformOverlay(ctx)
     }
@@ -271,6 +286,46 @@ final class CanvasView: NSView {
             ctx.fill(square)
             ctx.setStrokeColor(CGColor(gray: 0, alpha: 1))
             ctx.stroke(square)
+        }
+        ctx.restoreGState()
+    }
+
+    /// The active shape layer's outline with its anchors and the selected anchor's curve handles.
+    private func drawPathEditOverlay(_ ctx: CGContext) {
+        guard model.tool == .pathEdit, let shape = model.document.activeLayer.shape, !shape.anchors.isEmpty else { return }
+        func view(_ x: Double, _ y: Double) -> CGPoint { CGPoint(x: CGFloat(x) * zoom, y: CGFloat(y) * zoom) }
+        let anchors = shape.anchors
+        let path = CGMutablePath()
+        path.move(to: view(anchors[0].x, anchors[0].y))
+        let segments = shape.closed ? anchors.count : anchors.count - 1
+        if segments > 0 {
+            for i in 0..<segments {
+                let a = anchors[i], b = anchors[(i + 1) % anchors.count]
+                path.addCurve(to: view(b.x, b.y), control1: view(a.outX, a.outY), control2: view(b.inX, b.inY))
+            }
+        }
+        if shape.closed { path.closeSubpath() }
+        strokeOverlayPath(ctx, path, dashed: false)
+
+        ctx.saveGState()
+        if let s = selectedAnchor, anchors.indices.contains(s) {
+            let a = anchors[s]
+            let handles = CGMutablePath()
+            for (hx, hy) in [(a.inX, a.inY), (a.outX, a.outY)] where hx != a.x || hy != a.y {
+                handles.move(to: view(a.x, a.y))
+                handles.addLine(to: view(hx, hy))
+                handles.addEllipse(in: CGRect(x: CGFloat(hx) * zoom - 3.5, y: CGFloat(hy) * zoom - 3.5, width: 7, height: 7))
+            }
+            strokeOverlayPath(ctx, handles, dashed: false)
+        }
+        for (i, a) in anchors.enumerated() {
+            let p = view(a.x, a.y)
+            let box = CGRect(x: p.x - 3.5, y: p.y - 3.5, width: 7, height: 7)
+            ctx.setFillColor(i == selectedAnchor ? CGColor(gray: 0, alpha: 1) : CGColor(gray: 1, alpha: 1))
+            ctx.fill(box)
+            ctx.setStrokeColor(i == selectedAnchor ? CGColor(gray: 1, alpha: 1) : CGColor(gray: 0, alpha: 1))
+            ctx.setLineWidth(1)
+            ctx.stroke(box)
         }
         ctx.restoreGState()
     }
@@ -385,7 +440,12 @@ final class CanvasView: NSView {
             NSCursor.closedHand.set()
             return
         }
-        toolDown(at: documentPoint(for: event), modifiers: event.modifierFlags)
+        toolDown(at: documentPoint(for: event), modifiers: event.modifierFlags, pressure: pressure(of: event))
+    }
+
+    /// Pen pressure for tablet events; a mouse always reports full pressure.
+    private func pressure(of event: NSEvent) -> Double {
+        event.subtype == .tabletPoint ? Double(event.pressure) : 1
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -399,7 +459,7 @@ final class CanvasView: NSView {
         }
         let p = documentPoint(for: event)
         setHover(p)
-        toolDragged(to: p, modifiers: event.modifierFlags)
+        toolDragged(to: p, modifiers: event.modifierFlags, pressure: pressure(of: event))
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -441,7 +501,7 @@ final class CanvasView: NSView {
         return false
     }
 
-    func toolDown(at p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+    func toolDown(at p: CGPoint, modifiers: NSEvent.ModifierFlags = [], pressure: Double = 1) {
         if transform != nil { transformDown(at: p); return }
         let doc = model.document
         switch model.tool {
@@ -456,7 +516,8 @@ final class CanvasView: NSView {
             guard requirePaintableLayer() else { return }
             let o = model.options
             let kind: StrokeKind
-            var settings = BrushSettings(size: o.brushSize, hardness: o.hardness, opacity: o.opacity)
+            var settings = BrushSettings(size: o.brushSize, hardness: o.hardness, opacity: o.opacity,
+                                         pressureSize: o.pressureSize, pressureOpacity: o.pressureOpacity)
             switch model.tool {
             case .eraser:
                 // A mask has no transparency: erasing paints the background colour instead.
@@ -498,9 +559,24 @@ final class CanvasView: NSView {
                 kind = .paint(model.paintColor(model.foreground))
             }
             var session = StrokeSession(base: model.targetBitmap(), settings: settings, kind: kind)
-            let dirty = session.begin(x: Double(p.x), y: Double(p.y))
+            let dirty = session.begin(x: Double(p.x), y: Double(p.y), pressure: pressure)
             stroke = session
             applyStroke(dirty)
+
+        case .quickSelect:
+            let layer = doc.activeLayer
+            let source = model.options.sampleAllLayers || layer.isGroup || layer.isAdjustment ? model.composite : layer.bitmap
+            quickSource = source
+            quickBase = doc.selection
+            quickSubtract = modifiers.contains(.option)
+            var session = StrokeSession(base: source, settings: BrushSettings(size: model.options.brushSize, hardness: 1),
+                                        kind: .paint(.black))
+            _ = session.begin(x: Double(p.x), y: Double(p.y))
+            quickSession = session
+            updateQuickSelection()
+
+        case .pathEdit:
+            pathEditDown(at: p, modifiers: modifiers)
 
         case .marqueeRect, .marqueeEllipse, .gradient, .shapeRect, .shapeEllipse, .shapeLine, .crop:
             if model.tool != .marqueeRect && model.tool != .marqueeEllipse && model.tool != .crop && !makesShapeLayer {
@@ -581,13 +657,21 @@ final class CanvasView: NSView {
         }
     }
 
-    func toolDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags = []) {
+    func toolDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags = [], pressure: Double = 1) {
         if transform != nil { transformDragged(to: p, modifiers: modifiers); return }
         switch model.tool {
         case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn:
             guard stroke != nil else { return }
-            let dirty = stroke!.move(toX: Double(p.x), y: Double(p.y))
+            let dirty = stroke!.move(toX: Double(p.x), y: Double(p.y), pressure: pressure)
             applyStroke(dirty)
+
+        case .quickSelect:
+            guard quickSession != nil else { return }
+            _ = quickSession!.move(toX: Double(p.x), y: Double(p.y))
+            updateQuickSelection()
+
+        case .pathEdit:
+            pathEditDragged(to: p, modifiers: modifiers)
 
         case .marqueeRect, .marqueeEllipse, .gradient, .shapeRect, .shapeEllipse, .shapeLine, .crop:
             guard dragStart != nil else { return }
@@ -725,8 +809,14 @@ final class CanvasView: NSView {
                 let x0 = Double(min(a.x, b.x)).rounded(), y0 = Double(min(a.y, b.y)).rounded()
                 let x1 = Double(max(a.x, b.x)).rounded(), y1 = Double(max(a.y, b.y)).rounded()
                 guard x1 > x0, y1 > y0 else { return }
-                let shape = model.tool == .shapeRect ? ShapeContent.rectangle(x0: x0, y0: y0, x1: x1, y1: y1, fill: fill)
+                var shape = model.tool == .shapeRect ? ShapeContent.rectangle(x0: x0, y0: y0, x1: x1, y1: y1, fill: fill)
                     : ShapeContent.ellipse(x0: x0, y0: y0, x1: x1, y1: y1, fill: fill)
+                if !model.options.shapeFilled {
+                    // Outline only: the colour goes on the stroke instead of the fill.
+                    shape.stroke = fill
+                    shape.strokeWidth = model.options.strokeWidth
+                    shape.fill = RGBA(r: fill.r, g: fill.g, b: fill.b, a: 0)
+                }
                 model.perform(model.tool.title) { $0.addShapeLayer(shape) }
                 return
             }
@@ -769,6 +859,18 @@ final class CanvasView: NSView {
         case .pen:
             penDragging = false
 
+        case .quickSelect:
+            guard quickSession != nil else { return }
+            quickSession = nil
+            quickSource = nil
+            quickBase = nil
+            model.commit("Quick Selection")
+
+        case .pathEdit:
+            if pathEditChanged { model.commit("Edit Path") }
+            pathDrag = nil
+            pathEditChanged = false
+
         case .text:
             controller?.textToolClicked(at: p)
 
@@ -782,8 +884,124 @@ final class CanvasView: NSView {
 
     /// Rectangle and ellipse tools make a vector layer when asked to (and not while painting a mask).
     private var makesShapeLayer: Bool {
-        (model.tool == .shapeRect || model.tool == .shapeEllipse) && model.options.shapeAsLayer
-            && model.options.shapeFilled && !model.isEditingMask
+        (model.tool == .shapeRect || model.tool == .shapeEllipse) && model.options.shapeAsLayer && !model.isEditingMask
+    }
+
+    // MARK: Quick selection
+
+    /// Grows the selection from everything brushed so far and shows it.
+    private func updateQuickSelection() {
+        guard let session = quickSession, let source = quickSource else { return }
+        let doc = model.document
+        let grown = source.quickSelection(seeds: session.coverage, tolerance: Int(model.options.tolerance))
+        let existing = quickBase ?? Mask(width: doc.width, height: doc.height)
+        let result = existing.combined(with: grown, mode: quickSubtract ? .subtract : .add)
+        model.setSelectionLive(result.isEmpty ? nil : result)
+    }
+
+    // MARK: Path editing
+
+    private func activeShape() -> (index: Int, shape: ShapeContent)? {
+        let doc = model.document
+        guard let shape = doc.activeLayer.shape else { return nil }
+        return (doc.activeIndex, shape)
+    }
+
+    /// The part of the canvas a shape (with its outline and the layer's effects) can touch.
+    private func dirtyRect(of shape: ShapeContent, layer index: Int) -> IntRect {
+        guard let b = shape.bounds else { return .zero }
+        let rect = IntRect(x0: b.x0 - 2, y0: b.y0 - 2, x1: b.x1 + 2, y1: b.y1 + 2)
+        return model.document.affectedRect(forChange: rect, inLayer: index)
+    }
+
+    private func pathEditDown(at p: CGPoint, modifiers: NSEvent.ModifierFlags) {
+        pathDrag = nil
+        pathEditChanged = false
+        guard let (index, shape) = activeShape() else {
+            NSSound.beep()
+            controller?.showStatusMessage("Select a shape layer to edit its path.")
+            return
+        }
+        if let reason = model.moveBlockedReason {
+            NSSound.beep()
+            controller?.showStatusMessage(reason)
+            return
+        }
+        let reach = Double(7 / zoom)
+        let x = Double(p.x), y = Double(p.y)
+        // The selected anchor's curve handles are picked before anything else.
+        if let s = selectedAnchor, shape.anchors.indices.contains(s) {
+            let a = shape.anchors[s]
+            if (a.outX != a.x || a.outY != a.y) && hypot(a.outX - x, a.outY - y) <= reach {
+                pathDrag = .handle(s, outgoing: true)
+                return
+            }
+            if (a.inX != a.x || a.inY != a.y) && hypot(a.inX - x, a.inY - y) <= reach {
+                pathDrag = .handle(s, outgoing: false)
+                return
+            }
+        }
+        if let i = shape.anchorIndex(nearX: x, y: y, radius: reach) {
+            selectedAnchor = i
+            if modifiers.contains(.option) {
+                var edited = shape
+                edited.toggleSmooth(i)
+                model.perform("Convert Anchor") { $0.setShape(edited, at: index) }
+            } else {
+                pathDrag = .anchor(i)
+            }
+            needsDisplay = true
+            return
+        }
+        // Clicking the outline adds an anchor there, ready to be dragged.
+        if let hit = shape.nearestOutlinePoint(toX: x, y: y, tolerance: reach) {
+            var edited = shape
+            if let added = edited.insertAnchor(segment: hit.segment, t: hit.t) {
+                var doc = model.document
+                doc.setShape(edited, at: index)
+                model.setDocumentLive(doc, dirty: dirtyRect(of: shape, layer: index))
+                selectedAnchor = added
+                pathDrag = .anchor(added)
+                pathEditChanged = true
+            }
+            needsDisplay = true
+            return
+        }
+        selectedAnchor = nil
+        needsDisplay = true
+    }
+
+    private func pathEditDragged(to p: CGPoint, modifiers: NSEvent.ModifierFlags) {
+        guard let drag = pathDrag, let (index, shape) = activeShape() else { return }
+        var edited = shape
+        switch drag {
+        case .anchor(let i):
+            edited.moveAnchor(i, toX: Double(p.x), y: Double(p.y))
+        case .handle(let i, let outgoing):
+            // Option breaks the pair, so one side of the curve can be bent on its own.
+            edited.moveHandle(i, outgoing: outgoing, toX: Double(p.x), y: Double(p.y), mirrored: !modifiers.contains(.option))
+        }
+        if edited == shape { return }
+        var doc = model.document
+        doc.setShape(edited, at: index)
+        model.setDocumentLive(doc, dirty: dirtyRect(of: shape, layer: index).union(dirtyRect(of: edited, layer: index)))
+        pathEditChanged = true
+        needsDisplay = true
+    }
+
+    /// Removes the selected anchor (Delete with the Edit Path tool). Returns false if there was nothing to remove.
+    @discardableResult
+    func deleteSelectedAnchor() -> Bool {
+        guard model.tool == .pathEdit, let s = selectedAnchor, let (index, shape) = activeShape() else { return false }
+        var edited = shape
+        guard edited.removeAnchor(s) else {
+            NSSound.beep()
+            controller?.showStatusMessage("A shape needs at least three points.")
+            return true
+        }
+        selectedAnchor = nil
+        model.perform("Delete Anchor") { $0.setShape(edited, at: index) }
+        return true
     }
 
     // MARK: Snapping
@@ -925,6 +1143,11 @@ final class CanvasView: NSView {
         cancelFreeTransform()
         penAnchors = []
         penDragging = false
+        pathDrag = nil
+        pathEditChanged = false
+        quickSession = nil
+        quickSource = nil
+        quickBase = nil
         guideDrag = nil
         pendingCrop = nil
         dragStart = nil
@@ -951,6 +1174,7 @@ final class CanvasView: NSView {
                 needsDisplay = true
                 return
             }
+            if flags.isEmpty && deleteSelectedAnchor() { return }
             if flags.isEmpty { controller?.clearSelection(nil); return }
         default:
             break

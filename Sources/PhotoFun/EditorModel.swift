@@ -2,9 +2,9 @@ import AppKit
 import PhotoFunCore
 
 enum Tool: Int, CaseIterable {
-    case move, marqueeRect, marqueeEllipse, lasso, wand, crop, eyedropper
+    case move, marqueeRect, marqueeEllipse, lasso, wand, quickSelect, crop, eyedropper
     case brush, pencil, eraser, clone, heal, dodge, burn, bucket, gradient
-    case shapeRect, shapeEllipse, shapeLine, pen, text, hand, zoom
+    case shapeRect, shapeEllipse, shapeLine, pen, pathEdit, text, hand, zoom
 
     var title: String {
         switch self {
@@ -13,6 +13,8 @@ enum Tool: Int, CaseIterable {
         case .marqueeEllipse: return "Elliptical Marquee"
         case .lasso: return "Lasso"
         case .wand: return "Magic Wand"
+        case .quickSelect: return "Quick Selection"
+        case .pathEdit: return "Edit Path"
         case .crop: return "Crop"
         case .eyedropper: return "Eyedropper"
         case .brush: return "Brush"
@@ -42,6 +44,8 @@ enum Tool: Int, CaseIterable {
         case .marqueeEllipse: return "o"
         case .lasso: return "l"
         case .wand: return "w"
+        case .quickSelect: return "q"
+        case .pathEdit: return "."
         case .crop: return "c"
         case .eyedropper: return "i"
         case .brush: return "b"
@@ -70,6 +74,8 @@ enum Tool: Int, CaseIterable {
         case .marqueeEllipse: return "circle.dashed"
         case .lasso: return "lasso"
         case .wand: return "wand.and.stars"
+        case .quickSelect: return "paintbrush"
+        case .pathEdit: return "point.topleft.down.curvedto.point.bottomright.up"
         case .crop: return "crop"
         case .eyedropper: return "eyedropper"
         case .brush: return "paintbrush.pointed"
@@ -93,7 +99,7 @@ enum Tool: Int, CaseIterable {
 
     var usesBrush: Bool {
         switch self {
-        case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn: return true
+        case .brush, .pencil, .eraser, .clone, .heal, .dodge, .burn, .quickSelect: return true
         default: return false
         }
     }
@@ -118,6 +124,9 @@ struct ToolOptions {
     var exposure: Double = 0.5
     var snap = true
     var showGuides = true
+    /// With a pen tablet, pressure controls the brush size and/or how strongly it paints.
+    var pressureSize = true
+    var pressureOpacity = false
 }
 
 /// Editing state for one open document: the image, its undo history and the current tool setup.
@@ -134,6 +143,8 @@ final class EditorModel {
     var fileURL: URL?
     var title: String
     private(set) var isDirty = false
+    /// Goes up with every change to the document; autosave uses it to tell whether there is anything new.
+    private(set) var changeCount = 0
     /// Camera and file metadata (EXIF, GPS, IPTC…) of the opened image, written back on export.
     var imageProperties: [CFString: Any]?
 
@@ -159,6 +170,21 @@ final class EditorModel {
         self.title = title
         self.history = History(initial: document, name: historyName)
         self.composite = document.flattenedBitmap()
+        self.document.packInactiveLayers()
+    }
+
+    /// Changes the selection without recording history (used while a selection is being dragged out).
+    func setSelectionLive(_ mask: Mask?) {
+        document.selection = mask
+        outlineCache = nil
+        onOverlayChanged?()
+    }
+
+    /// Marks a document as having unsaved changes without adding an undo step (a recovered document).
+    func markUnsaved() {
+        isDirty = true
+        changeCount += 1
+        onStateChanged?()
     }
 
     // MARK: Document mutation
@@ -253,6 +279,7 @@ final class EditorModel {
         guard document.layers.indices.contains(index) else { return }
         beforeExternalChange?()
         document.activeIndex = index
+        document.packInactiveLayers()
         editingMaskFlag = editMask && document.layers[index].mask != nil
         maskScratch = nil
         onStateChanged?()
@@ -260,8 +287,11 @@ final class EditorModel {
 
     /// Records the current document as a new undo step.
     func commit(_ name: String) {
+        // Layers that are not being worked on are stored cropped to their content.
+        document.packInactiveLayers()
         history.push(name: name, document: document)
         isDirty = true
+        changeCount += 1
         onStateChanged?()
     }
 
@@ -279,6 +309,7 @@ final class EditorModel {
         guard document.layers.indices.contains(index), index != document.activeIndex else { return }
         beforeExternalChange?()
         document.activeIndex = index
+        document.packInactiveLayers()
         editingMaskFlag = false
         maskScratch = nil
         onStateChanged?()
@@ -303,6 +334,7 @@ final class EditorModel {
     private func restore(_ doc: Document) {
         setDocumentLive(doc)
         isDirty = true
+        changeCount += 1
         onStateChanged?()
     }
 

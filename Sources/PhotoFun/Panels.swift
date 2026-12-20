@@ -201,13 +201,19 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         } else if layer.isAdjustment {
             layerImage = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: "Adjustment layer")
         } else {
-            layerImage = ImageCodec.thumbnail(of: layer.bitmap, maxSide: 64)
+            // Sampled straight from the layer's storage, so packed layers are not unpacked for a preview.
+            layerImage = ImageCodec.thumbnail(of: layer.thumbnail(maxSide: 64), maxSide: 64)
         }
         let thumb = thumbnailButton(image: layerImage, highlighted: isActive && !editingMask,
                                     tip: layer.isGroup ? "Group" : (layer.isAdjustment ? "Adjustment layer" : "Paint on the layer")) { [weak self] in
             self?.model.selectLayer(index, editMask: false)
         }
         var views: [NSView] = [eye]
+        if layer.clipped {
+            let arrow = makeLabel("↳", size: NSFont.systemFontSize)
+            arrow.toolTip = "Clipped to the layer below"
+            views.append(arrow)
+        }
         if layer.isGroup {
             let disclosure = ClosureButton(title: layer.collapsed ? "▸" : "▾") { [weak self] in
                 self?.controller?.toggleGroupCollapsed(at: index)

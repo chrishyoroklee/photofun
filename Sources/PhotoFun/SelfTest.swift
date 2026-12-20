@@ -275,6 +275,7 @@ enum SelfTest {
 
         failures += Int(runLayerFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
         failures += Int(runProFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
+        failures += Int(runStudioFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
 
         print(failures == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED (\(failures) failures)")
         return failures == 0 ? 0 : 1
@@ -1023,6 +1024,316 @@ enum SelfTest {
         check(model.document.guides.count == 2, "clearing guides can be undone")
 
         controller.window?.close()
+        return failures
+    }
+
+    /// Packed layer storage, clipping masks, shape strokes and path editing, pen pressure,
+    /// quick selection, edge refinement and crash recovery, on a fourth document.
+    static func runStudioFeatures(appDelegate: AppDelegate, screenshotDirectory: URL?) -> Int32 {
+        var failures: Int32 = 0
+        func check(_ condition: Bool, _ what: String) {
+            if condition {
+                print("ok    \(what)")
+            } else {
+                failures += 1
+                print("FAIL  \(what)")
+            }
+        }
+        let red = RGBA(r: 255, g: 0, b: 0), blue = RGBA(r: 0, g: 0, b: 255)
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("photofun-studio-\(ProcessInfo.processInfo.processIdentifier)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        Recovery.directoryOverride = dir.appendingPathComponent("recovery")
+
+        let controller = appDelegate.show(Document(width: 640, height: 420), title: "Studio", url: nil)
+        let model = controller.model, canvas = controller.canvas
+        model.history.limit = 1000
+        controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 780), display: true)
+        controller.window?.layoutIfNeeded()
+        controller.zoomActual(nil)
+
+        func drag(_ tool: Tool, from a: CGPoint, to b: CGPoint, modifiers: NSEvent.ModifierFlags = [], pressure: Double = 1) {
+            controller.selectTool(tool)
+            canvas.toolDown(at: a, modifiers: modifiers, pressure: pressure)
+            for i in 1...8 {
+                let t = CGFloat(i) / 8
+                canvas.toolDragged(to: CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t), modifiers: modifiers, pressure: pressure)
+            }
+            canvas.toolUp(at: b, modifiers: modifiers)
+        }
+        func pixel(_ x: Int, _ y: Int) -> RGBA { model.composite[x, y] }
+        func difference(_ a: Bitmap, _ b: Bitmap) -> Int {
+            guard a.data.count == b.data.count else { return 255 }
+            var worst = 0
+            for i in 0..<a.data.count { worst = max(worst, abs(Int(a.data[i]) - Int(b.data[i]))) }
+            return worst
+        }
+        func lastStep() -> String { model.history.entries.last?.name ?? "" }
+        func steps() -> Int { model.history.entries.count }
+
+        // Layer memory: layers that are not being edited are stored cropped to their content.
+        model.options.shapeAsLayer = false
+        controller.newLayer(nil)
+        model.foreground = red
+        drag(.shapeRect, from: CGPoint(x: 100, y: 100), to: CGPoint(x: 200, y: 180))
+        controller.newLayer(nil)
+        model.foreground = blue
+        drag(.shapeEllipse, from: CGPoint(x: 300, y: 200), to: CGPoint(x: 400, y: 300))
+        let fullLayer = 640 * 420 * 4
+        check(model.document.layers[1].isPacked && model.document.layers[1].storedPixelBytes <= 110 * 90 * 4,
+              "an inactive layer is stored cropped to its content (\(model.document.layers[1].storedPixelBytes) of \(fullLayer) bytes)")
+        check(!model.document.layers[2].isPacked && !model.document.layers[0].isPacked,
+              "the layer being edited and the full background stay canvas-sized")
+        check(pixel(150, 140) == red && pixel(350, 250) == blue && pixel(50, 50) == .white, "the picture is unchanged by packing")
+        model.selectLayer(1, editMask: false)
+        check(model.document.layers[2].isPacked, "switching layers packs the one that was left")
+        model.foreground = .black
+        model.options.brushSize = 10
+        model.options.hardness = 1
+        drag(.brush, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 60, y: 20))
+        check(!model.document.layers[1].isPacked && model.document.layers[1].bitmap[40, 20] == .black
+              && model.document.layers[1].bitmap[150, 140] == red, "painting on a packed layer unpacks it with its pixels intact")
+        check(model.history.storedBytes < fullLayer * 5, "undo history counts the packed sizes (\(model.history.storedBytes) bytes)")
+        check(controller.layersPanel.rows.count == 3, "layers panel shows packed layers")
+
+        // Clipping masks.
+        model.selectLayer(2, editMask: false)
+        controller.newLayer(nil)
+        model.foreground = .black
+        model.background = .white
+        drag(.gradient, from: CGPoint(x: 0, y: 200), to: CGPoint(x: 640, y: 200), modifiers: .shift)
+        check(pixel(50, 50) != .white && pixel(150, 140) != red, "a gradient layer covers the picture")
+        controller.toggleClippingMask(nil)
+        let inside = pixel(350, 250)
+        check(model.document.layers[3].clipped && lastStep() == "Create Clipping Mask", "Create Clipping Mask clips the layer to the one below")
+        check(pixel(50, 50) == .white && pixel(150, 140) == red && pixel(302, 215) == .white, "the clipped layer shows only inside the layer below")
+        check(inside.r == inside.g && inside.g == inside.b && inside.r > 100 && inside.r < 180, "inside, the clipped layer's pixels show (\(inside.r))")
+        let clipItem = NSMenuItem(title: "", action: #selector(EditorWindowController.toggleClippingMask(_:)), keyEquivalent: "")
+        check(controller.validateMenuItem(clipItem) && clipItem.title == "Release Clipping Mask", "the menu offers to release it")
+        controller.addAdjustmentLayer(.invert, interactive: false)
+        controller.toggleClippingMask(nil)
+        let inverted = pixel(350, 250)
+        check(model.document.layers[4].clipped && abs(Int(inverted.r) - (255 - Int(inside.r))) <= 1 && pixel(50, 50) == .white && pixel(150, 140) == red,
+              "an adjustment layer can be clipped too, and then only recolours that layer (\(inside.r) → \(inverted.r))")
+        let stepsBefore = steps()
+        model.selectLayer(0, editMask: false)
+        controller.toggleClippingMask(nil)
+        check(steps() == stepsBefore && !model.document.layers[0].clipped, "the bottom layer has nothing to clip to")
+        model.selectLayer(4, editMask: false)
+        controller.toggleClippingMask(nil)
+        check(!model.document.layers[4].clipped && pixel(50, 50) == .black && lastStep() == "Release Clipping Mask",
+              "releasing lets the adjustment affect everything again")
+        controller.performUndo(nil)
+        check(model.document.layers[4].clipped && pixel(50, 50) == .white, "undo clips it again")
+        let clippedPicture = model.document.flattenedBitmap()
+        do {
+            let native = dir.appendingPathComponent("clip.pfun")
+            try ImageCodec.save(model.document, to: native)
+            let loaded = try ImageCodec.loadDocument(from: native)
+            check(loaded.layers.count == 5 && loaded.layers[3].clipped && loaded.layers[4].clipped && loaded.flattenedBitmap() == clippedPicture,
+                  "native format keeps clipping masks")
+            check(loaded.layers[1].isPacked && loaded.pixelBytes < fullLayer * 3, "documents are packed when opened (\(loaded.pixelBytes) bytes)")
+            let psd = dir.appendingPathComponent("clip.psd")
+            try ImageCodec.export(model.document, to: psd, format: .psd)
+            let psdDifference = difference(try ImageCodec.loadDocument(from: psd).flattenedBitmap(), clippedPicture)
+            check(psdDifference <= 3, "PSD export reproduces the clipped picture (max difference \(psdDifference))")
+        } catch {
+            check(false, "clipping file round trips threw \(error)")
+        }
+
+        // Outlined vector shapes.
+        model.options.shapeAsLayer = true
+        model.options.shapeFilled = false
+        model.options.strokeWidth = 6
+        model.options.opacity = 1
+        let green = RGBA(r: 0, g: 160, b: 60)
+        model.foreground = green
+        drag(.shapeRect, from: CGPoint(x: 450, y: 40), to: CGPoint(x: 600, y: 140))
+        let shapeIndex = model.document.activeIndex
+        check(model.document.activeLayer.shape?.stroke == green && model.document.activeLayer.shape?.fill.a == 0
+              && model.document.activeLayer.shape?.strokeWidth == 6, "an unfilled vector shape is an outline")
+        check(pixel(450, 90) == green && pixel(525, 40) == green && pixel(525, 90) == .white, "the outline is drawn and the inside is empty")
+        controller.setShapeFill(red)
+        check(pixel(525, 90) == red && pixel(450, 90) == green && lastStep() == "Shape Fill", "a shape's fill can be changed afterwards")
+        controller.setShapeStroke(nil, width: 0)
+        check(pixel(447, 90) == .white && pixel(452, 90) == red && model.document.activeLayer.shape?.stroke == nil, "and its outline removed")
+        controller.setShapeStroke(.black, width: 4)
+        check(pixel(450, 90) == .black && pixel(525, 90) == red && lastStep() == "Shape Stroke", "or set to another colour and width")
+        var strokeDocument = Document(width: 100, height: 100)
+        if let shape = model.document.activeLayer.shape { strokeDocument.addShapeLayer(shape.transformed(by: Affine.translation(-440, -30))) }
+        let strokeSVG = ImageCodec.svgData(strokeDocument).flatMap { String(data: $0, encoding: .utf8) } ?? ""
+        check(strokeSVG.contains("stroke=\"#000000\"") && strokeSVG.contains("stroke-width=\"4.00\"") && strokeSVG.contains("fill=\"#ff0000\""),
+              "SVG export writes the outline")
+
+        // Editing a path after it is drawn.
+        controller.selectTool(.pathEdit)
+        var before = steps()
+        canvas.toolDown(at: CGPoint(x: 600, y: 40))
+        canvas.toolDragged(to: CGPoint(x: 615, y: 30))
+        canvas.toolDragged(to: CGPoint(x: 630, y: 20))
+        canvas.toolUp(at: CGPoint(x: 630, y: 20))
+        var anchors = model.document.activeLayer.shape?.anchors ?? []
+        check(anchors.count == 4 && anchors[1].x == 630 && anchors[1].y == 20 && canvas.selectedAnchor == 1, "dragging an anchor moves it")
+        check(pixel(615, 35) == red && steps() == before + 1 && lastStep() == "Edit Path", "the shape is redrawn, as one undo step")
+        before = steps()
+        canvas.toolDown(at: CGPoint(x: 525, y: 140))
+        canvas.toolDragged(to: CGPoint(x: 525, y: 170))
+        canvas.toolUp(at: CGPoint(x: 525, y: 170))
+        anchors = model.document.activeLayer.shape?.anchors ?? []
+        check(anchors.count == 5 && pixel(525, 160) == red && steps() == before + 1, "clicking the outline adds an anchor that can be dragged")
+        let addedIndex = canvas.selectedAnchor ?? -1
+        canvas.toolDown(at: CGPoint(x: 525, y: 170), modifiers: .option)
+        canvas.toolUp(at: CGPoint(x: 525, y: 170), modifiers: .option)
+        anchors = model.document.activeLayer.shape?.anchors ?? []
+        let smooth = anchors.indices.contains(addedIndex) ? anchors[addedIndex] : PathAnchor(x: 0, y: 0)
+        check(smooth.outX != smooth.x && lastStep() == "Convert Anchor", "Option-click turns a corner into a curve")
+        canvas.toolDown(at: CGPoint(x: smooth.outX, y: smooth.outY))
+        canvas.toolDragged(to: CGPoint(x: smooth.outX - 10, y: smooth.outY + 25))
+        canvas.toolUp(at: CGPoint(x: smooth.outX - 10, y: smooth.outY + 25))
+        anchors = model.document.activeLayer.shape?.anchors ?? []
+        if anchors.indices.contains(addedIndex) {
+            let bent = anchors[addedIndex]
+            check(bent.outY == smooth.outY + 25 && bent.inY == 2 * bent.y - bent.outY && lastStep() == "Edit Path",
+                  "dragging a curve handle bends the path, with the opposite handle mirrored")
+        } else {
+            check(false, "the added anchor is still there")
+        }
+        controller.window?.displayIfNeeded()
+        screenshot(controller.window?.contentView, name: "shot6", directory: screenshotDirectory)
+        check(canvas.deleteSelectedAnchor() && model.document.activeLayer.shape?.anchors.count == 4 && lastStep() == "Delete Anchor",
+              "Delete removes the selected anchor")
+        check(model.document.layers[shapeIndex].shape != nil && model.document.layers[shapeIndex].shape?.stroke == .black,
+              "the layer is still a vector shape with its outline")
+        controller.selectTool(.brush)
+        check(canvas.selectedAnchor == nil, "leaving the tool clears the anchor selection")
+
+        // Pen pressure.
+        controller.newLayer(nil)
+        model.foreground = .black
+        model.options.brushSize = 40
+        model.options.hardness = 1
+        model.options.opacity = 1
+        model.options.pressureSize = true
+        model.options.pressureOpacity = false
+        func thickness(atX x: Int, around y: Int) -> Int {
+            let bitmap = model.document.activeLayer.bitmap
+            return ((y - 30)..<(y + 30)).filter { $0 >= 0 && $0 < 420 && bitmap[x, $0].a >= 128 }.count
+        }
+        drag(.brush, from: CGPoint(x: 50, y: 345), to: CGPoint(x: 250, y: 345), pressure: 0.2)
+        let thin = thickness(atX: 150, around: 345)
+        drag(.brush, from: CGPoint(x: 50, y: 390), to: CGPoint(x: 250, y: 390), pressure: 1)
+        let thick = thickness(atX: 150, around: 390)
+        check(abs(thin - 8) <= 2 && abs(thick - 40) <= 2, "pen pressure sets the brush size (\(thin) px at 20%, \(thick) px at full pressure)")
+        model.options.pressureSize = false
+        model.options.pressureOpacity = true
+        drag(.brush, from: CGPoint(x: 50, y: 290), to: CGPoint(x: 250, y: 290), pressure: 0.3)
+        let faint = Int(model.document.activeLayer.bitmap[150, 290].a)
+        check(abs(faint - 77) <= 3 && thickness(atX: 150, around: 290) == 0, "or how strongly it paints (alpha \(faint) at 30%)")
+        model.options.pressureSize = true
+        model.options.pressureOpacity = false
+        drag(.brush, from: CGPoint(x: 300, y: 390), to: CGPoint(x: 400, y: 390))
+        check(abs(thickness(atX: 350, around: 390) - 40) <= 2, "a mouse always paints at full size")
+
+        // Crash recovery.
+        check(controller.autosaveTimer?.isValid == true, "autosave runs on a timer")
+        check(controller.autosave(wait: true) && FileManager.default.fileExists(atPath: Recovery.documentURL(controller.recoveryID).path),
+              "unsaved changes are written to a recovery copy")
+        check(!controller.autosave(wait: true), "nothing is rewritten when nothing changed")
+        drag(.brush, from: CGPoint(x: 450, y: 390), to: CGPoint(x: 500, y: 390))
+        check(controller.autosave(wait: true), "a new change is picked up")
+        let pending = Recovery.pending()
+        check(pending.count == 1 && pending.first?.info.title == "Studio", "the recovery copy is found at the next launch")
+        let recovered = appDelegate.restore(pending)
+        if let back = recovered.first {
+            check(back.model.document.flattenedBitmap() == model.document.flattenedBitmap()
+                  && back.model.document.layers.count == model.document.layers.count, "a recovered document has every layer and pixel")
+            check(back.model.document.layers[shapeIndex].shape != nil && back.model.document.layers[3].clipped,
+                  "and stays editable (shapes, clipping)")
+            check(back.model.isDirty && back.model.title == "Studio" && back.model.history.entries.first?.name == "Recovered",
+                  "it opens as an unsaved document")
+            back.window?.close()
+            Recovery.queue.sync {}
+            check(Recovery.pending().isEmpty, "closing it on purpose discards the recovery copy")
+        } else {
+            check(false, "the recovery copy opens")
+        }
+        drag(.brush, from: CGPoint(x: 520, y: 390), to: CGPoint(x: 560, y: 390))
+        controller.autosave(wait: true)
+        check(Recovery.pending().count == 1, "editing continues to be protected")
+        let saved = dir.appendingPathComponent("studio.pfun")
+        model.fileURL = saved
+        controller.saveDocument(nil)
+        Recovery.queue.sync {}
+        check(!model.isDirty && FileManager.default.fileExists(atPath: saved.path) && Recovery.pending().isEmpty,
+              "saving removes the recovery copy")
+        check((try? ImageCodec.loadDocument(from: saved)) == model.document, "the saved file reopens as the same document")
+
+        // Quick selection and Refine Edge, on a photo-like subject: a noisy red disc on a noisy blue background.
+        var subject = Bitmap(width: 300, height: 300)
+        var seed: UInt32 = 2024
+        for y in 0..<300 {
+            for x in 0..<300 {
+                seed = seed &* 1664525 &+ 1013904223
+                let n = Int(seed >> 24) % 21 - 10
+                let onDisc = hypot(Double(x) + 0.5 - 150, Double(y) + 0.5 - 150) <= 90
+                subject[x, y] = onDisc ? RGBA(r: UInt8(215 + n), g: UInt8(40 + n), b: UInt8(40 + n))
+                    : RGBA(r: UInt8(40 + n), g: UInt8(60 + n), b: UInt8(200 + n))
+            }
+        }
+        let photo = appDelegate.show(Document(bitmap: subject), title: "Subject", url: nil)
+        let photoModel = photo.model, photoCanvas = photo.canvas
+        photo.zoomActual(nil)
+        func selectionErrors() -> Int {
+            guard let selection = photoModel.document.selection else { return 300 * 300 }
+            var wrong = 0
+            for y in 0..<300 {
+                for x in 0..<300 {
+                    let onDisc = hypot(Double(x) + 0.5 - 150, Double(y) + 0.5 - 150) <= 90
+                    if (selection[x, y] >= 128) != onDisc { wrong += 1 }
+                }
+            }
+            return wrong
+        }
+        photoModel.options.brushSize = 12
+        photoModel.options.tolerance = 24
+        photo.selectTool(.quickSelect)
+        photoCanvas.toolDown(at: CGPoint(x: 140, y: 150))
+        photoCanvas.toolDragged(to: CGPoint(x: 150, y: 150))
+        check(photoModel.document.selection?[150, 150] == 255, "quick selection shows while dragging")
+        photoCanvas.toolDragged(to: CGPoint(x: 160, y: 150))
+        photoCanvas.toolUp(at: CGPoint(x: 160, y: 150))
+        check(selectionErrors() == 0 && photoModel.history.entries.last?.name == "Quick Selection" && photoModel.history.entries.count == 2,
+              "a short drag over the subject selects exactly the subject (\(selectionErrors()) wrong pixels)")
+        photoCanvas.toolDown(at: CGPoint(x: 150, y: 150), modifiers: .option)
+        photoCanvas.toolUp(at: CGPoint(x: 150, y: 150), modifiers: .option)
+        check(photoModel.document.effectiveSelection == nil, "Option-drag subtracts")
+        photo.performUndo(nil)
+        check(selectionErrors() == 0, "undo brings the selection back")
+
+        photo.selectTool(.marqueeRect)
+        photoCanvas.toolDown(at: CGPoint(x: 70, y: 70))
+        photoCanvas.toolDragged(to: CGPoint(x: 230, y: 230))
+        photoCanvas.toolUp(at: CGPoint(x: 230, y: 230))
+        let rough = selectionErrors()
+        photo.refineSelection(EdgeRefinement(edgeRadius: 14))
+        let refined = selectionErrors()
+        check(rough > 2000 && refined < rough / 8 && photoModel.history.entries.last?.name == "Refine Edge",
+              "Refine Edge pulls a rough selection onto the subject's edge (\(rough) → \(refined) wrong pixels)")
+        photo.refineSelection(EdgeRefinement(feather: 4))
+        let soft = photoModel.document.selection?.data.filter { $0 > 40 && $0 < 215 }.count ?? 0
+        check(soft > 500, "Refine Edge can feather (\(soft) partly selected pixels)")
+        let refineItem = NSMenuItem(title: "", action: #selector(EditorWindowController.refineEdge(_:)), keyEquivalent: "")
+        check(photo.validateMenuItem(refineItem), "Refine Edge is available with a selection")
+        photo.window?.close()
+
+        // Closing a window on purpose leaves nothing to recover.
+        drag(.brush, from: CGPoint(x: 580, y: 390), to: CGPoint(x: 600, y: 390))
+        controller.autosave(wait: true)
+        check(Recovery.pending().count == 1, "a recovery copy exists before closing")
+        controller.window?.close()
+        Recovery.queue.sync {}
+        check(Recovery.pending().isEmpty, "closing the document removes its recovery copy")
+        Recovery.directoryOverride = nil
         return failures
     }
 }

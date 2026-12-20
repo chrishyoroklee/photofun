@@ -28,6 +28,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private let historyPanel: HistoryPanel
     private var statusMessage: String?
     private var didInitialFit = false
+    /// Names this document's crash-recovery copy.
+    var recoveryID = UUID().uuidString
+    /// The model's change count when the recovery copy was last written.
+    var autosavedChange = 0
+    var autosaveTimer: Timer?
 
     init(model: EditorModel) {
         self.model = model
@@ -60,6 +65,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         colorsChanged()
         selectTool(model.tool)
         window.center()
+        startAutosave()
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
@@ -268,9 +274,25 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             addCheckboxOption("Sample All Layers", checked: model.options.sampleAllLayers) { model.options.sampleAllLayers = $0 }
         }
 
+        func pressure() {
+            addCheckboxOption("Pressure: Size", checked: model.options.pressureSize) { model.options.pressureSize = $0 }
+            addCheckboxOption("Opacity", checked: model.options.pressureOpacity) { model.options.pressureOpacity = $0 }
+        }
+
         switch tool {
         case .brush, .eraser:
-            size(); hardness(); opacity()
+            size(); hardness(); opacity(); pressure()
+        case .quickSelect:
+            size(); tolerance()
+            addCheckboxOption("Sample All Layers", checked: model.options.sampleAllLayers) { model.options.sampleAllLayers = $0 }
+            addOption(makeLabel("Drag over the subject · Option subtracts", color: .secondaryLabelColor))
+        case .pathEdit:
+            addOption(ClosureButton(title: "Fill") { [weak self] in self?.setShapeFill(model.foreground) })
+            addOption(ClosureButton(title: "No Fill") { [weak self] in self?.setShapeFill(nil) })
+            addOption(ClosureButton(title: "Stroke") { [weak self] in self?.setShapeStroke(model.foreground, width: model.options.strokeWidth) })
+            addOption(ClosureButton(title: "No Stroke") { [weak self] in self?.setShapeStroke(nil, width: 0) })
+            addSliderOption("Width", min: 1, max: 100, value: model.options.strokeWidth, suffix: " px") { model.options.strokeWidth = $0 }
+            addOption(makeLabel("Drag points · click the outline to add · Option-click converts · Delete removes", color: .secondaryLabelColor))
         case .heal:
             size(); hardness()
             addOption(makeLabel("Paint over a blemish · Option-click chooses where to copy texture from", color: .secondaryLabelColor))
@@ -450,6 +472,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     func windowWillClose(_ notification: Notification) {
+        stopAutosave()
         onClose?(self)
     }
 
@@ -468,6 +491,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         do {
             try ImageCodec.save(model.document, to: target)
             model.markSaved(url: target)
+            discardRecoveryCopy()
             NSDocumentController.shared.noteNewRecentDocumentURL(target)
             return true
         } catch {
@@ -544,6 +568,11 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             return copy.moveLayerUp(at: doc.activeIndex) != nil
         case #selector(ungroupLayers(_:)):
             return doc.activeLayer.isGroup
+        case #selector(toggleClippingMask(_:)):
+            item.title = doc.activeLayer.clipped ? "Release Clipping Mask" : "Create Clipping Mask"
+            return doc.activeLayer.clipped || doc.canClip(at: doc.activeIndex)
+        case #selector(refineEdge(_:)):
+            return doc.effectiveSelection != nil
         case #selector(distributeLayers(_:)):
             return doc.siblings(of: doc.activeIndex).filter { doc.contentBounds(at: $0) != nil }.count >= 3
         case #selector(contentAwareFill(_:)):

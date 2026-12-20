@@ -8,6 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenus()
+        offerRecovery()
         if controllers.isEmpty {
             show(Document(width: 1280, height: 720, background: .white), title: nextUntitledName(), url: nil)
         }
@@ -19,6 +20,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// A normal quit: nothing needs recovering next time.
+    func applicationWillTerminate(_ notification: Notification) {
+        for controller in controllers { controller.stopAutosave() }
+        Recovery.queue.sync {}
+    }
+
+    /// Offers back documents that were being edited when the app last stopped without quitting normally.
+    private func offerRecovery() {
+        let entries = Recovery.queue.sync { Recovery.pending() }
+        guard !entries.isEmpty else { return }
+        let alert = NSAlert()
+        if entries.count == 1 {
+            alert.messageText = "PhotoFun did not quit normally. Recover “\(entries[0].info.title)”?"
+        } else {
+            alert.messageText = "PhotoFun did not quit normally. Recover \(entries.count) unsaved documents?"
+        }
+        let formatter = DateFormatter()
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .short
+        alert.informativeText = "They were saved automatically, most recently \(formatter.string(from: entries[entries.count - 1].info.saved))."
+        alert.addButton(withTitle: "Recover")
+        alert.addButton(withTitle: "Discard")
+        if alert.runModal() == .alertFirstButtonReturn {
+            restore(entries)
+        } else {
+            Recovery.queue.sync { for entry in entries { Recovery.remove(id: entry.id) } }
+        }
+    }
+
+    /// Opens recovery copies as unsaved documents. Each keeps its recovery copy until it is saved or closed.
+    @discardableResult
+    func restore(_ entries: [Recovery.Entry]) -> [EditorWindowController] {
+        var opened = [EditorWindowController]()
+        for entry in entries {
+            guard let document = try? ImageCodec.loadDocument(from: entry.documentURL) else {
+                Recovery.queue.sync { Recovery.remove(id: entry.id) }
+                continue
+            }
+            // Only a native document is saved back to where it came from; anything else asks for a name.
+            let original = entry.info.originalPath.map { URL(fileURLWithPath: $0) }
+            let url = original?.pathExtension.lowercased() == DocumentFile.fileExtension ? original : nil
+            let controller = show(document, title: entry.info.title, url: url, historyName: "Recovered")
+            controller.recoveryID = entry.id
+            controller.model.markUnsaved()
+            controller.autosavedChange = controller.model.changeCount
+            opened.append(controller)
+        }
+        return opened
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if controllers.isEmpty { newDocument(nil) }
@@ -220,6 +271,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("New Group", #selector(C.newGroup(_:))),
             item("Group Layer", #selector(C.groupLayers(_:)), "g"),
             item("Ungroup", #selector(C.ungroupLayers(_:)), "g", [.command, .shift]),
+            item("Create Clipping Mask", #selector(C.toggleClippingMask(_:)), "g", [.command, .option]),
             sep(),
             menu("New Adjustment Layer", Operations.adjustments.enumerated().map {
                 item($0.element.menuTitle, #selector(C.newAdjustmentLayer(_:)), tag: $0.offset)
@@ -262,6 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Feather…", #selector(C.featherSelection(_:))),
             item("Expand…", #selector(C.expandSelection(_:))),
             item("Contract…", #selector(C.contractSelection(_:))),
+            item("Refine Edge…", #selector(C.refineEdge(_:)), "r", [.command, .option]),
             sep(),
             item("From Pen Path", #selector(C.pathToSelection(_:))),
         ]))

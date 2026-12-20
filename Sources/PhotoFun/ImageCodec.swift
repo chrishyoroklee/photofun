@@ -377,7 +377,8 @@ enum ImageCodec {
             + "width=\"\(doc.width)\" height=\"\(doc.height)\" viewBox=\"0 0 \(doc.width) \(doc.height)\">\n"
         // Adjustment layers and masked groups have no SVG equivalent: fall back to one flat image.
         let needsFlattening = doc.layers.indices.contains { i in
-            doc.isEffectivelyVisible(i) && (doc.layers[i].isAdjustment || (doc.layers[i].isGroup && doc.layers[i].mask != nil))
+            doc.isEffectivelyVisible(i) && (doc.layers[i].isAdjustment || doc.layers[i].clipped
+                                            || (doc.layers[i].isGroup && doc.layers[i].mask != nil))
         }
         if needsFlattening {
             guard let image = embedded(doc.flattenedBitmap(), "") else { return nil }
@@ -402,8 +403,14 @@ enum ImageCodec {
                     if top > i { emit(parent: layer.id, range: i..<top, indent: indent + "  ") }
                     body += "\(indent)</g>\n"
                 } else if let shape = layer.shape, layer.style.isEmpty, layer.mask == nil {
-                    let alpha = shape.fill.a < 255 ? String(format: " fill-opacity=\"%.3f\"", Double(shape.fill.a) / 255) : ""
-                    body += "\(indent)<path d=\"\(shape.svgPath)\" fill=\"\(hex(shape.fill))\"\(alpha) fill-rule=\"evenodd\"\(attributes(layer))/>\n"
+                    var paint = shape.fill.a == 0 ? " fill=\"none\"" : " fill=\"\(hex(shape.fill))\" fill-rule=\"evenodd\""
+                    if shape.fill.a > 0 && shape.fill.a < 255 { paint += String(format: " fill-opacity=\"%.3f\"", Double(shape.fill.a) / 255) }
+                    if shape.effectiveStrokeWidth > 0, let stroke = shape.stroke {
+                        paint += String(format: " stroke=\"%@\" stroke-width=\"%.2f\" stroke-linejoin=\"round\" stroke-linecap=\"round\"",
+                                        hex(stroke), shape.effectiveStrokeWidth)
+                        if stroke.a < 255 { paint += String(format: " stroke-opacity=\"%.3f\"", Double(stroke.a) / 255) }
+                    }
+                    body += "\(indent)<path d=\"\(shape.svgPath)\"\(paint)\(attributes(layer))/>\n"
                 } else if let text = layer.text, text.rtf == nil, text.boxWidth == nil, layer.style.isEmpty, layer.mask == nil {
                     let family = text.fontName.map { xmlEscaped($0) } ?? "-apple-system, Helvetica, Arial, sans-serif"
                     let nsFont = ImageCodec.font(family: text.fontName, size: CGFloat(text.fontSize))

@@ -320,6 +320,28 @@ public struct Layer: Equatable {
     public var canvasWidth: Int { store.canvasWidth }
     public var canvasHeight: Int { store.canvasHeight }
 
+    /// A small point-sampled preview of the layer, made without unpacking it.
+    public func thumbnail(maxSide: Int) -> Bitmap {
+        let cw = store.canvasWidth, ch = store.canvasHeight
+        guard cw > 0, ch > 0, maxSide > 0 else { return Bitmap(width: 1, height: 1) }
+        let scale = min(1, Double(maxSide) / Double(max(cw, ch)))
+        let tw = max(1, Int((Double(cw) * scale).rounded())), th = max(1, Int((Double(ch) * scale).rounded()))
+        var out = Bitmap(width: tw, height: th)
+        let fx = store.frame?.x ?? 0, fy = store.frame?.y ?? 0
+        let sw = store.bitmap.width, sh = store.bitmap.height
+        for ty in 0..<th {
+            let ly = min(ch - 1, Int((Double(ty) + 0.5) * Double(ch) / Double(th))) - fy
+            if ly < 0 || ly >= sh { continue }
+            for tx in 0..<tw {
+                let lx = min(cw - 1, Int((Double(tx) + 0.5) * Double(cw) / Double(tw))) - fx
+                if lx < 0 || lx >= sw { continue }
+                let si = (ly * sw + lx) * 4, di = (ty * tw + tx) * 4
+                for k in 0..<4 { out.data[di + k] = store.bitmap.data[si + k] }
+            }
+        }
+        return out
+    }
+
     var stored: PixelStore { store }
     /// The pixels inside `area` of the canvas, without unpacking.
     public func croppedPixels(to area: IntRect) -> Bitmap { store.cropped(to: area) }
