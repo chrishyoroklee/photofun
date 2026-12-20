@@ -173,6 +173,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: Menus
 
+    /// Minimize has its own action because Command-M belongs to Curves here.
+    @objc func minimizeFrontWindow(_ sender: Any?) {
+        (NSApp.keyWindow ?? NSApp.mainWindow)?.miniaturize(nil)
+    }
+
     private func item(_ title: String, _ action: Selector?, _ key: String = "", _ modifiers: NSEvent.ModifierFlags = [.command],
                       tag: Int = 0) -> NSMenuItem {
         let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
@@ -348,7 +353,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ]))
 
         let windowMenuItem = menu("Window", [
-            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", [.command, .control]),
+            item("Minimize", #selector(AppDelegate.minimizeFrontWindow(_:)), "m", [.command, .control]),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
             sep(),
             item("Bring All to Front", #selector(NSApplication.arrangeInFront(_:))),
