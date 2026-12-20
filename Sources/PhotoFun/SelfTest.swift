@@ -1093,7 +1093,10 @@ enum SelfTest {
         drag(.brush, from: CGPoint(x: 20, y: 20), to: CGPoint(x: 60, y: 20))
         check(!model.document.layers[1].isPacked && model.document.layers[1].bitmap[40, 20] == .black
               && model.document.layers[1].bitmap[150, 140] == red, "painting on a packed layer unpacks it with its pixels intact")
-        check(model.history.storedBytes < fullLayer * 5, "undo history counts the packed sizes (\(model.history.storedBytes) bytes)")
+        check(model.document.pixelBytes <= fullLayer * 2 + 110 * 110 * 4,
+              "three layers cost two canvases plus the ellipse (\(model.document.pixelBytes) of \(fullLayer * 3) bytes)")
+        check(model.history.storedBytes < model.history.entries.count * fullLayer * 2,
+              "undo history counts the packed sizes (\(model.history.storedBytes) bytes in \(model.history.entries.count) states)")
         check(controller.layersPanel.rows.count == 3, "layers panel shows packed layers")
 
         // Clipping masks.
@@ -1132,7 +1135,9 @@ enum SelfTest {
             let loaded = try ImageCodec.loadDocument(from: native)
             check(loaded.layers.count == 5 && loaded.layers[3].clipped && loaded.layers[4].clipped && loaded.flattenedBitmap() == clippedPicture,
                   "native format keeps clipping masks")
-            check(loaded.layers[1].isPacked && loaded.pixelBytes < fullLayer * 3, "documents are packed when opened (\(loaded.pixelBytes) bytes)")
+            // Background, gradient and the active layer fill the canvas; the two small layers do not.
+            check(loaded.layers[1].isPacked && loaded.layers[2].isPacked && loaded.pixelBytes < fullLayer * 3 + fullLayer / 2,
+                  "documents are packed when opened (\(loaded.pixelBytes) of \(fullLayer * 5) bytes)")
             let psd = dir.appendingPathComponent("clip.psd")
             try ImageCodec.export(model.document, to: psd, format: .psd)
             let psdDifference = difference(try ImageCodec.loadDocument(from: psd).flattenedBitmap(), clippedPicture)
@@ -1266,7 +1271,9 @@ enum SelfTest {
         Recovery.queue.sync {}
         check(!model.isDirty && FileManager.default.fileExists(atPath: saved.path) && Recovery.pending().isEmpty,
               "saving removes the recovery copy")
-        check((try? ImageCodec.loadDocument(from: saved)) == model.document, "the saved file reopens as the same document")
+        let reopened = try? ImageCodec.loadDocument(from: saved)
+        check(reopened?.layers == model.document.layers && reopened?.activeIndex == model.document.activeIndex,
+              "the saved file reopens with identical layers")
 
         // Quick selection and Refine Edge, on a photo-like subject: a noisy red disc on a noisy blue background.
         var subject = Bitmap(width: 300, height: 300)

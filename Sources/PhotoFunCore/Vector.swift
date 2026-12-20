@@ -248,6 +248,11 @@ public struct ShapeContent: Equatable, Codable {
         let nextIndex = (segment + 1) % count
         var p0 = anchors[segment], p3 = anchors[nextIndex]
         func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * t }
+        // On a straight edge the new point is a plain corner, so dragging it makes two straight edges.
+        if p0.outX == p0.x && p0.outY == p0.y && p3.inX == p3.x && p3.inY == p3.y {
+            anchors.insert(PathAnchor(x: mix(p0.x, p3.x), y: mix(p0.y, p3.y)), at: segment + 1)
+            return segment + 1
+        }
         // De Casteljau subdivision of the cubic p0, p0.out, p3.in, p3.
         let ax = mix(p0.x, p0.outX), ay = mix(p0.y, p0.outY)
         let bx = mix(p0.outX, p3.inX), by = mix(p0.outY, p3.inY)

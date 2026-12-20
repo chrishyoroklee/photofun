@@ -276,6 +276,8 @@ final class StudioTests: XCTestCase {
         XCTAssertEqual(hit?.segment, 2)
         let added = shape.insertAnchor(segment: hit!.segment, t: hit!.t)
         XCTAssertEqual(added, 3); XCTAssertEqual(shape.anchors.count, 5)
+        XCTAssertEqual(shape.anchors[3].outX, shape.anchors[3].x, "a point added on a straight edge is a corner")
+        XCTAssertEqual(shape.anchors[3].inY, shape.anchors[3].y)
         XCTAssertLessThanOrEqual(maxDifference(shape.rasterized(width: 80, height: 50), before), 1)
 
         // Same on a curve.
