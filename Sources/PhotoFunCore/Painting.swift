@@ -11,10 +11,16 @@ public struct BrushSettings: Equatable {
     public var spacing: Double
     /// When false the dab has a hard, aliased edge (pencil).
     public var antialiased: Bool
+    /// Pen pressure scales the brush size (light pressure draws a thinner line).
+    public var pressureSize: Bool
+    /// Pen pressure scales how strongly each dab covers.
+    public var pressureOpacity: Bool
 
-    public init(size: Double = 20, hardness: Double = 0.8, opacity: Double = 1, spacing: Double = 0.1, antialiased: Bool = true) {
+    public init(size: Double = 20, hardness: Double = 0.8, opacity: Double = 1, spacing: Double = 0.1, antialiased: Bool = true,
+                pressureSize: Bool = false, pressureOpacity: Bool = false) {
         self.size = size; self.hardness = hardness; self.opacity = opacity
         self.spacing = spacing; self.antialiased = antialiased
+        self.pressureSize = pressureSize; self.pressureOpacity = pressureOpacity
     }
 }
 
@@ -37,6 +43,7 @@ public struct StrokeSession {
     public let kind: StrokeKind
     public private(set) var coverage: Mask
     private var last: (x: Double, y: Double)?
+    private var lastPressure: Double = 1
     private var distanceToNextDab: Double = 0
 
     public init(base: Bitmap, settings: BrushSettings, kind: StrokeKind) {
@@ -46,36 +53,49 @@ public struct StrokeSession {
         self.coverage = Mask(width: base.width, height: base.height)
     }
 
-    private var radius: Double { max(0.5, settings.size / 2) }
-    private var step: Double { max(0.5, settings.size * max(0.02, settings.spacing)) }
+    /// Brush radius at a pen pressure (0...1).
+    private func radius(_ pressure: Double) -> Double {
+        let scale = settings.pressureSize ? max(0.08, clamp01(pressure)) : 1
+        return max(0.5, settings.size * scale / 2)
+    }
 
-    /// Starts the stroke; returns the rectangle whose coverage changed.
-    public mutating func begin(x: Double, y: Double) -> IntRect {
+    private func step(_ pressure: Double) -> Double {
+        max(0.5, radius(pressure) * 2 * max(0.02, settings.spacing))
+    }
+
+    /// Starts the stroke; returns the rectangle whose coverage changed. `pressure` is 1 for a mouse.
+    public mutating func begin(x: Double, y: Double, pressure: Double = 1) -> IntRect {
         last = (x, y)
-        distanceToNextDab = step
-        return dab(x: x, y: y)
+        lastPressure = pressure
+        distanceToNextDab = step(pressure)
+        return dab(x: x, y: y, pressure: pressure)
     }
 
     /// Extends the stroke to a new point; returns the rectangle whose coverage changed.
-    public mutating func move(toX x: Double, y: Double) -> IntRect {
-        guard let from = last else { return begin(x: x, y: y) }
+    public mutating func move(toX x: Double, y: Double, pressure: Double = 1) -> IntRect {
+        guard let from = last else { return begin(x: x, y: y, pressure: pressure) }
         let dx = x - from.x, dy = y - from.y
         let dist = (dx * dx + dy * dy).squareRoot()
         var dirty = IntRect.zero
         if dist <= 0 { return dirty }
+        let startPressure = lastPressure
         var travelled = distanceToNextDab
         while travelled <= dist {
             let t = travelled / dist
-            dirty = dirty.union(dab(x: from.x + dx * t, y: from.y + dy * t))
-            travelled += step
+            // Pressure changes smoothly along the segment.
+            let p = startPressure + (pressure - startPressure) * t
+            dirty = dirty.union(dab(x: from.x + dx * t, y: from.y + dy * t, pressure: p))
+            travelled += step(p)
         }
         distanceToNextDab = travelled - dist
         last = (x, y)
+        lastPressure = pressure
         return dirty
     }
 
-    private mutating func dab(x cx: Double, y cy: Double) -> IntRect {
-        let r = radius
+    private mutating func dab(x cx: Double, y cy: Double, pressure: Double) -> IntRect {
+        let r = radius(pressure)
+        let flow = settings.pressureOpacity ? clamp01(pressure) : 1
         let w = coverage.width, h = coverage.height
         let box = IntRect(x0: cx - r - 1, y0: cy - r - 1, x1: cx + r + 1, y1: cy + r + 1)
             .intersection(IntRect(x: 0, y: 0, width: w, height: h))
@@ -103,6 +123,7 @@ public struct StrokeSession {
                             c = min(edge, hard >= 0.999 ? 1 : t * t * (3 - 2 * t))
                         }
                     }
+                    c *= flow
                     if c <= 0 { continue }
                     let v = UInt8((c * 255).rounded())
                     if v > m[y * w + x] { m[y * w + x] = v }

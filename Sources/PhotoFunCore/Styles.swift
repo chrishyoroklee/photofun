@@ -3,13 +3,18 @@ import Foundation
 extension Document {
     /// Draws a layer that has effects: shadow and stroke underneath, then the (optionally recoloured) pixels.
     static func renderStyled(_ layer: Layer, onto out: inout Bitmap, rect r: IntRect) {
-        let w = layer.bitmap.width, h = layer.bitmap.height
+        let w = layer.canvasWidth
         let mask = layer.activeMask
+        // The pixels may be stored cropped to their content.
+        let pixels = layer.stored
+        let fx = pixels.frame?.x ?? 0, fy = pixels.frame?.y ?? 0
+        let fw = pixels.bitmap.width, fh = pixels.bitmap.height
 
-        /// Layer coverage (alpha × mask, 0...255) at a canvas position; zero outside the canvas.
+        /// Layer coverage (alpha × mask, 0...255) at a canvas position; zero outside the stored pixels.
         @inline(__always) func coverage(_ x: Int, _ y: Int) -> Int {
-            if x < 0 || y < 0 || x >= w || y >= h { return 0 }
-            let a = Int(layer.bitmap.data[(y * w + x) * 4 + 3])
+            let lx = x - fx, ly = y - fy
+            if lx < 0 || ly < 0 || lx >= fw || ly >= fh { return 0 }
+            let a = Int(pixels.bitmap.data[(ly * fw + lx) * 4 + 3])
             guard let m = mask else { return a }
             return (a * Int(m.data[y * w + x]) + 127) / 255
         }
@@ -68,7 +73,7 @@ extension Document {
         }
 
         if let overlay = layer.style.colorOverlay, overlay.opacity > 0 {
-            var content = layer.bitmap.cropped(to: r)
+            var content = layer.croppedPixels(to: r)
             let t = Int((clamp01(overlay.opacity) * Double(overlay.color.a)).rounded())
             let target = [Int(overlay.color.r), Int(overlay.color.g), Int(overlay.color.b)]
             let n = r.width * r.height
@@ -94,7 +99,7 @@ extension Document {
             }
             blend(content, origin: (r.x, r.y), onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode)
         } else {
-            blend(layer.bitmap, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode, mask: mask)
+            blendPixels(of: layer, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode, mask: mask)
         }
     }
 }

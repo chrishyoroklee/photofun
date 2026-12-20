@@ -151,6 +151,38 @@ public struct Mask: Equatable {
         return m
     }
 
+    /// Coverage of a line of the given thickness through `points` (round joins and ends).
+    public static func polyline(width: Int, height: Int, points: [(x: Double, y: Double)], closed: Bool, thickness: Double) -> Mask {
+        var m = Mask(width: width, height: height)
+        guard points.count >= 2, width > 0, height > 0 else { return m }
+        let r = max(0.5, thickness / 2)
+        let canvas = IntRect(x: 0, y: 0, width: width, height: height)
+        var path = points
+        if closed, let first = points.first { path.append(first) }
+        m.data.withUnsafeMutableBufferPointer { p in
+            for s in 1..<path.count {
+                let x0 = path[s - 1].x, y0 = path[s - 1].y, x1 = path[s].x, y1 = path[s].y
+                let box = IntRect(x0: min(x0, x1) - r - 1, y0: min(y0, y1) - r - 1, x1: max(x0, x1) + r + 1, y1: max(y0, y1) + r + 1)
+                    .intersection(canvas)
+                if box.isEmpty { continue }
+                let dx = x1 - x0, dy = y1 - y0
+                let lenSq = dx * dx + dy * dy
+                for y in box.y..<box.maxY {
+                    for x in box.x..<box.maxX {
+                        let px = Double(x) + 0.5 - x0, py = Double(y) + 0.5 - y0
+                        let t = lenSq > 0 ? clamp01((px * dx + py * dy) / lenSq) : 0
+                        let ex = px - t * dx, ey = py - t * dy
+                        let c = clamp01(r + 0.5 - (ex * ex + ey * ey).squareRoot())
+                        if c <= 0 { continue }
+                        let v = UInt8((c * 255).rounded())
+                        if v > p[y * width + x] { p[y * width + x] = v }
+                    }
+                }
+            }
+        }
+        return m
+    }
+
     // MARK: Combining
 
     public func combined(with other: Mask, mode: SelectionMode) -> Mask {

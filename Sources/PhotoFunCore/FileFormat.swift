@@ -9,7 +9,7 @@ import Foundation
 public enum DocumentFile {
     public static let fileExtension = "pfun"
     static let magic: [UInt8] = [0x50, 0x46, 0x55, 0x4E]
-    static let version: UInt8 = 3
+    static let version: UInt8 = 4
 
     public enum FormatError: Error, Equatable {
         case notAPhotoFunFile
@@ -39,6 +39,8 @@ public enum DocumentFile {
             var smartTransform: Affine?
             var smartWidth: Int?
             var smartHeight: Int?
+            // Added in version 4.
+            var clipped: Bool?
         }
         var width: Int
         var height: Int
@@ -91,7 +93,8 @@ public enum DocumentFile {
                                                  text: $0.text, id: $0.id, parentID: $0.parentID,
                                                  isGroup: $0.isGroup ? true : nil, collapsed: $0.collapsed ? true : nil,
                                                  shape: $0.shape, smartTransform: $0.smart?.transform,
-                                                 smartWidth: $0.smart?.source.width, smartHeight: $0.smart?.source.height)
+                                                 smartWidth: $0.smart?.source.width, smartHeight: $0.smart?.source.height,
+                                                 clipped: $0.clipped ? true : nil)
                             }, guides: doc.guides.isEmpty ? nil : doc.guides)
         let json = try JSONEncoder().encode(header)
         var out = Data(magic)
@@ -172,6 +175,7 @@ public enum DocumentFile {
             layer.parentID = info.parentID
             layer.isGroup = info.isGroup ?? false
             layer.collapsed = info.collapsed ?? false
+            layer.clipped = info.clipped ?? false
             layer.shape = info.shape
             if let t = info.smartTransform, let sw = info.smartWidth, let sh = info.smartHeight {
                 guard sw > 0, sh > 0, sw <= 30000, sh <= 30000 else { throw FormatError.corrupt("invalid placed image") }
@@ -187,6 +191,7 @@ public enum DocumentFile {
         }
         var doc = Document(width: header.width, height: header.height, layers: layers, activeIndex: header.activeIndex)
         doc.guides = header.guides ?? []
+        doc.packInactiveLayers()
         return doc
     }
 

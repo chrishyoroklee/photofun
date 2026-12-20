@@ -89,10 +89,21 @@ extension Document {
         while i < range.upperBound {
             let layer = layers[i]
             if layer.parentID == parent {
-                if !layer.isGroup && layer.visible && layer.opacity > 0 {
-                    Document.render(layer, onto: &out, rect: r)
+                // Layers directly above that are clipped to this one are drawn inside its outline.
+                var end = i + 1
+                if !layer.isGroup && !layer.isAdjustment {
+                    while end < range.upperBound, layers[end].parentID == parent, layers[end].clipped, !layers[end].isGroup {
+                        end += 1
+                    }
                 }
-                i += 1
+                if !layer.isGroup && layer.visible && layer.opacity > 0 {
+                    if end > i + 1 {
+                        renderClipped(base: layer, members: (i + 1)..<end, onto: &out, rect: r)
+                    } else {
+                        Document.render(layer, onto: &out, rect: r)
+                    }
+                }
+                i = end
                 continue
             }
             // Bottom of a nested group: its header is the next layer up that belongs to `parent`.
@@ -116,6 +127,75 @@ extension Document {
         }
     }
 
+    /// Draws a layer together with the layers clipped to it: they are composited onto its pixels
+    /// and keep its outline, then the result is blended with the base layer's settings and effects.
+    private func renderClipped(base: Layer, members: Range<Int>, onto out: inout Bitmap, rect r: IntRect) {
+        var margin = base.style.margin
+        for k in members { margin = max(margin, layers[k].style.margin) }
+        let area = r.insetBy(-margin).intersection(bounds)
+        if area.isEmpty { return }
+        var tmp = base.croppedPixels(to: area)
+        let n = area.width * area.height
+        if let m = base.activeMask {
+            let w = width
+            tmp.data.withUnsafeMutableBufferPointer { p in
+                for y in 0..<area.height {
+                    for x in 0..<area.width {
+                        let i = (y * area.width + x) * 4 + 3
+                        p[i] = UInt8((Int(p[i]) * Int(m.data[(area.y + y) * w + area.x + x]) + 127) / 255)
+                    }
+                }
+            }
+        }
+        var outline = [UInt8](repeating: 0, count: n)
+        for i in 0..<n { outline[i] = tmp.data[i * 4 + 3] }
+        let local = IntRect(x: 0, y: 0, width: area.width, height: area.height)
+        for k in members {
+            var l = layers[k]
+            guard l.visible, l.opacity > 0 else { continue }
+            l.setStore(PixelStore(full: l.croppedPixels(to: area)))
+            if let m = l.mask { l.mask = m.cropped(to: area) }
+            Document.render(l, onto: &tmp, rect: local)
+        }
+        tmp.data.withUnsafeMutableBufferPointer { p in
+            for i in 0..<n { p[i * 4 + 3] = outline[i] }
+        }
+        var composed = Layer(name: base.name, store: PixelStore(cropped: tmp, frame: area, canvasWidth: width, canvasHeight: height))
+        composed.opacity = base.opacity
+        composed.blendMode = base.blendMode
+        composed.style = base.style
+        Document.render(composed, onto: &out, rect: r)
+    }
+
+    /// The layer a clipped layer at `index` takes its outline from, if there is one.
+    public func clipBase(of index: Int) -> Int? {
+        guard layers.indices.contains(index), !layers[index].isGroup else { return nil }
+        var i = index - 1
+        while i >= 0, layers[i].parentID == layers[index].parentID, !layers[i].isGroup {
+            if !layers[i].clipped || i == 0 || layers[i - 1].parentID != layers[index].parentID || layers[i - 1].isGroup {
+                return layers[i].isAdjustment ? nil : i
+            }
+            i -= 1
+        }
+        return nil
+    }
+
+    /// Whether the layer at `index` has a layer below it that it could be clipped to.
+    public func canClip(at index: Int) -> Bool {
+        guard layers.indices.contains(index), index > 0, !layers[index].isGroup else { return false }
+        let below = layers[index - 1]
+        return below.parentID == layers[index].parentID && !below.isGroup && (!below.isAdjustment || below.clipped)
+    }
+
+    /// Clips the layer to the one below it, or releases it.
+    @discardableResult
+    public mutating func setClipped(_ clipped: Bool, at index: Int) -> Bool {
+        guard layers.indices.contains(index) else { return false }
+        if clipped && !canClip(at: index) { return false }
+        layers[index].clipped = clipped
+        return true
+    }
+
     /// Composites a group's members on their own, then blends the result with the group's settings.
     private func renderIsolated(group: Layer, members: Range<Int>, onto out: inout Bitmap, rect r: IntRect) {
         var margin = 0
@@ -126,9 +206,7 @@ extension Document {
             var cropped = [Layer]()
             for k in members {
                 var l = layers[k]
-                let savedStyle = l.style
-                l.bitmap = l.bitmap.cropped(to: area)
-                l.style = savedStyle
+                l.setStore(PixelStore(full: l.croppedPixels(to: area)))
                 if let m = l.mask { l.mask = m.cropped(to: area) }
                 if l.parentID == group.id { l.parentID = nil }
                 cropped.append(l)
@@ -339,7 +417,7 @@ extension Document {
     public func contentBounds(at index: Int) -> IntRect? {
         var box: IntRect?
         for i in blockRange(at: index) where !layers[i].isGroup && !layers[i].isAdjustment {
-            if let b = layers[i].bitmap.contentBounds() { box = box.map { $0.union(b) } ?? b }
+            if let b = layers[i].pixelBounds { box = box.map { $0.union(b) } ?? b }
         }
         return box
     }

@@ -64,9 +64,19 @@ public struct ShapeContent: Equatable, Codable {
     public var anchors: [PathAnchor]
     public var closed: Bool
     public var fill: RGBA
+    /// Outline colour and width; nil for no outline. The outline is centred on the path.
+    public var stroke: RGBA?
+    public var strokeWidth: Double?
 
-    public init(anchors: [PathAnchor], closed: Bool = true, fill: RGBA) {
+    public init(anchors: [PathAnchor], closed: Bool = true, fill: RGBA, stroke: RGBA? = nil, strokeWidth: Double? = nil) {
         self.anchors = anchors; self.closed = closed; self.fill = fill
+        self.stroke = stroke; self.strokeWidth = strokeWidth
+    }
+
+    /// The outline width actually drawn (zero when there is no outline).
+    public var effectiveStrokeWidth: Double {
+        guard let s = stroke, s.a > 0, let w = strokeWidth, w > 0 else { return 0 }
+        return w
     }
 
     public static func rectangle(x0: Double, y0: Double, x1: Double, y1: Double, fill: RGBA) -> ShapeContent {
@@ -125,10 +135,133 @@ public struct ShapeContent: Equatable, Codable {
         Mask.polygon(width: width, height: height, points: flattened())
     }
 
+    /// Coverage of the outline alone.
+    public func strokeCoverage(width: Int, height: Int) -> Mask {
+        let w = effectiveStrokeWidth
+        guard w > 0 else { return Mask(width: width, height: height) }
+        return Mask.polyline(width: width, height: height, points: flattened(), closed: closed, thickness: w)
+    }
+
     public func rasterized(width: Int, height: Int) -> Bitmap {
         var out = Bitmap(width: width, height: height)
-        out.fill(fill, mask: coverage(width: width, height: height))
+        if fill.a > 0 { out.fill(fill, mask: coverage(width: width, height: height)) }
+        if effectiveStrokeWidth > 0, let s = stroke { out.fill(s, mask: strokeCoverage(width: width, height: height)) }
         return out
+    }
+
+    // MARK: Editing
+
+    private static func hasHandles(_ a: PathAnchor) -> Bool {
+        a.inX != a.x || a.inY != a.y || a.outX != a.x || a.outY != a.y
+    }
+
+    /// The anchor within `radius` of a point, nearest first.
+    public func anchorIndex(nearX x: Double, y: Double, radius: Double) -> Int? {
+        var best: Int?, bestDistance = radius
+        for (i, a) in anchors.enumerated() {
+            let d = hypot(a.x - x, a.y - y)
+            if d <= bestDistance { best = i; bestDistance = d }
+        }
+        return best
+    }
+
+    /// Moves an anchor, carrying its curve handles along.
+    public mutating func moveAnchor(_ i: Int, toX x: Double, y: Double) {
+        guard anchors.indices.contains(i) else { return }
+        let dx = x - anchors[i].x, dy = y - anchors[i].y
+        anchors[i].x = x; anchors[i].y = y
+        anchors[i].inX += dx; anchors[i].inY += dy
+        anchors[i].outX += dx; anchors[i].outY += dy
+    }
+
+    /// Moves one curve handle of an anchor. With `mirrored` the opposite handle follows, keeping the curve smooth.
+    public mutating func moveHandle(_ i: Int, outgoing: Bool, toX x: Double, y: Double, mirrored: Bool = true) {
+        guard anchors.indices.contains(i) else { return }
+        var a = anchors[i]
+        if outgoing {
+            a.outX = x; a.outY = y
+            if mirrored { a.inX = 2 * a.x - x; a.inY = 2 * a.y - y }
+        } else {
+            a.inX = x; a.inY = y
+            if mirrored { a.outX = 2 * a.x - x; a.outY = 2 * a.y - y }
+        }
+        anchors[i] = a
+    }
+
+    /// Removes an anchor; a closed outline keeps at least three, an open one two.
+    @discardableResult
+    public mutating func removeAnchor(_ i: Int) -> Bool {
+        guard anchors.indices.contains(i), anchors.count > (closed ? 3 : 2) else { return false }
+        anchors.remove(at: i)
+        return true
+    }
+
+    /// Switches an anchor between a sharp corner and a smooth curve through its neighbours.
+    public mutating func toggleSmooth(_ i: Int) {
+        guard anchors.indices.contains(i) else { return }
+        var a = anchors[i]
+        if ShapeContent.hasHandles(a) {
+            a.inX = a.x; a.inY = a.y; a.outX = a.x; a.outY = a.y
+        } else {
+            let count = anchors.count
+            let hasPrevious = closed || i > 0, hasNext = closed || i < count - 1
+            let previous = anchors[(i + count - 1) % count], next = anchors[(i + 1) % count]
+            let px = hasPrevious ? previous.x : a.x, py = hasPrevious ? previous.y : a.y
+            let nx = hasNext ? next.x : a.x, ny = hasNext ? next.y : a.y
+            let tx = (nx - px) / 6, ty = (ny - py) / 6
+            a.inX = a.x - tx; a.inY = a.y - ty
+            a.outX = a.x + tx; a.outY = a.y + ty
+        }
+        anchors[i] = a
+    }
+
+    private func segmentPoint(_ segment: Int, _ t: Double) -> (x: Double, y: Double) {
+        let p0 = anchors[segment], p3 = anchors[(segment + 1) % anchors.count]
+        let u = 1 - t
+        let w0 = u * u * u, w1 = 3 * u * u * t, w2 = 3 * u * t * t, w3 = t * t * t
+        return (w0 * p0.x + w1 * p0.outX + w2 * p3.inX + w3 * p3.x, w0 * p0.y + w1 * p0.outY + w2 * p3.inY + w3 * p3.y)
+    }
+
+    /// The place on the outline nearest a point, if within `tolerance`.
+    public func nearestOutlinePoint(toX x: Double, y: Double, tolerance: Double) -> (segment: Int, t: Double)? {
+        let count = anchors.count
+        let segments = closed ? count : count - 1
+        guard segments > 0 else { return nil }
+        var best: (segment: Int, t: Double)?, bestDistance = tolerance
+        for s in 0..<segments {
+            for step in 1..<48 {
+                let t = Double(step) / 48
+                let p = segmentPoint(s, t)
+                let d = hypot(p.x - x, p.y - y)
+                if d <= bestDistance { best = (s, t); bestDistance = d }
+            }
+        }
+        return best
+    }
+
+    /// Adds an anchor on the outline without changing its shape; returns the new anchor's index.
+    @discardableResult
+    public mutating func insertAnchor(segment: Int, t: Double) -> Int? {
+        let count = anchors.count
+        let segments = closed ? count : count - 1
+        guard segment >= 0, segment < segments, t > 0, t < 1 else { return nil }
+        let nextIndex = (segment + 1) % count
+        var p0 = anchors[segment], p3 = anchors[nextIndex]
+        func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * t }
+        // De Casteljau subdivision of the cubic p0, p0.out, p3.in, p3.
+        let ax = mix(p0.x, p0.outX), ay = mix(p0.y, p0.outY)
+        let bx = mix(p0.outX, p3.inX), by = mix(p0.outY, p3.inY)
+        let cx = mix(p3.inX, p3.x), cy = mix(p3.inY, p3.y)
+        let abx = mix(ax, bx), aby = mix(ay, by)
+        let bcx = mix(bx, cx), bcy = mix(by, cy)
+        let mx = mix(abx, bcx), my = mix(aby, bcy)
+        p0.outX = ax; p0.outY = ay
+        p3.inX = cx; p3.inY = cy
+        anchors[segment] = p0
+        anchors[nextIndex] = p3
+        let added = PathAnchor(x: mx, y: my, inX: abx, inY: aby, outX: bcx, outY: bcy)
+        anchors.insert(added, at: segment + 1)
+        return segment + 1
     }
 
     /// SVG path data ("M … C … Z").
@@ -145,6 +278,16 @@ public struct ShapeContent: Equatable, Codable {
             }
         }
         return closed ? d + " Z" : d
+    }
+
+    /// Bounds of the outline including its stroke.
+    public var bounds: (x0: Double, y0: Double, x1: Double, y1: Double)? {
+        let points = flattened()
+        guard let first = points.first else { return nil }
+        var x0 = first.x, y0 = first.y, x1 = first.x, y1 = first.y
+        for p in points { x0 = min(x0, p.x); y0 = min(y0, p.y); x1 = max(x1, p.x); y1 = max(y1, p.y) }
+        let half = effectiveStrokeWidth / 2
+        return (x0 - half, y0 - half, x1 + half, y1 + half)
     }
 }
 

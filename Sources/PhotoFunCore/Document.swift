@@ -110,11 +110,33 @@ public struct Document: Equatable {
             return
         }
         if layer.style.isEmpty {
-            blend(layer.bitmap, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode, mask: layer.activeMask)
+            blendPixels(of: layer, onto: &out, rect: r, opacity: layer.opacity, mode: layer.blendMode, mask: layer.activeMask)
         } else {
             renderStyled(layer, onto: &out, rect: r)
         }
     }
+
+    /// Blends a layer's pixels, wherever they are stored, onto `dst` within `r`.
+    static func blendPixels(of layer: Layer, onto dst: inout Bitmap, rect r: IntRect, opacity: Double, mode: BlendMode,
+                            mask: Mask? = nil) {
+        let s = layer.stored
+        guard let f = s.frame else {
+            blend(s.bitmap, onto: &dst, rect: r, opacity: opacity, mode: mode, mask: mask)
+            return
+        }
+        let area = r.intersection(f)
+        if area.isEmpty { return }
+        blend(s.bitmap, origin: (f.x, f.y), onto: &dst, rect: area, opacity: opacity, mode: mode, mask: mask)
+    }
+
+    /// Stores every layer except the active one cropped to its content, which is what keeps
+    /// documents with many small layers on a large canvas affordable.
+    public mutating func packInactiveLayers() {
+        for i in layers.indices where i != activeIndex { layers[i].pack() }
+    }
+
+    /// Bytes of layer pixel data held by the document.
+    public var pixelBytes: Int { layers.reduce(0) { $0 + $1.storedPixelBytes } }
 
     /// Blends `src` onto `dst` within `r`. `src` may be a smaller bitmap whose top-left sits at `origin`.
     static func blend(_ src: Bitmap, origin: (x: Int, y: Int) = (0, 0), onto dst: inout Bitmap, rect r: IntRect,
@@ -442,7 +464,7 @@ public final class History {
         }
         for entry in entries {
             for layer in entry.document.layers {
-                count(layer.bitmap.data)
+                count(layer.stored.bitmap.data)
                 if let m = layer.mask { count(m.data) }
                 if let s = layer.smart { count(s.source.data) }
                 if let o = layer.offCanvas { count(o.bitmap.data) }

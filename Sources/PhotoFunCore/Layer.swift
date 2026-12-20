@@ -206,23 +206,125 @@ public struct OffCanvasContent: Equatable {
     public var y: Int
 }
 
+/// A layer's pixels: canvas-sized while they are being edited, or cropped to their content
+/// ("packed") to save memory. A layer holding a small object on a large canvas then costs
+/// only the object's area.
+struct PixelStore: Equatable {
+    /// Canvas-sized when `frame` is nil, otherwise the size of `frame`.
+    var bitmap: Bitmap
+    /// Where `bitmap` sits on the canvas when packed.
+    var frame: IntRect?
+    var canvasWidth: Int
+    var canvasHeight: Int
+    /// Set once packing was found not worthwhile, so unchanged pixels are not scanned again.
+    var packAttempted = false
+
+    init(full: Bitmap) {
+        bitmap = full
+        canvasWidth = full.width
+        canvasHeight = full.height
+    }
+
+    init(cropped: Bitmap, frame: IntRect, canvasWidth: Int, canvasHeight: Int) {
+        precondition(cropped.width == frame.width && cropped.height == frame.height, "packed pixels do not match their frame")
+        bitmap = cropped
+        self.frame = frame
+        self.canvasWidth = canvasWidth
+        self.canvasHeight = canvasHeight
+    }
+
+    /// Equal when they show the same pixels, however they are stored.
+    static func == (a: PixelStore, b: PixelStore) -> Bool {
+        guard a.canvasWidth == b.canvasWidth, a.canvasHeight == b.canvasHeight else { return false }
+        if a.frame == b.frame { return a.bitmap == b.bitmap }
+        return a.full == b.full
+    }
+
+    /// The canvas-sized pixels.
+    var full: Bitmap {
+        guard let f = frame else { return bitmap }
+        var out = Bitmap(width: canvasWidth, height: canvasHeight)
+        let area = f.intersection(IntRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
+        if area.isEmpty { return out }
+        let cw = canvasWidth, fw = f.width
+        out.data.withUnsafeMutableBufferPointer { o in
+            bitmap.data.withUnsafeBufferPointer { s in
+                for y in area.y..<area.maxY {
+                    let si = ((y - f.y) * fw + (area.x - f.x)) * 4
+                    let di = (y * cw + area.x) * 4
+                    for k in 0..<(area.width * 4) { o[di + k] = s[si + k] }
+                }
+            }
+        }
+        return out
+    }
+
+    mutating func unpack() {
+        if frame != nil {
+            bitmap = full
+            frame = nil
+        }
+        packAttempted = false
+    }
+
+    /// Crops the storage to the non-transparent content when that frees at least half of it.
+    mutating func pack() {
+        guard frame == nil, !packAttempted else { return }
+        packAttempted = true
+        let box = bitmap.contentBounds() ?? IntRect.zero
+        guard box.width * box.height * 2 <= canvasWidth * canvasHeight else { return }
+        bitmap = bitmap.cropped(to: box)
+        frame = box
+    }
+
+    /// The pixels inside `area` (canvas coordinates) as a bitmap of that size.
+    func cropped(to area: IntRect) -> Bitmap {
+        guard let f = frame else { return bitmap.cropped(to: area) }
+        return bitmap.cropped(to: IntRect(x: area.x - f.x, y: area.y - f.y, width: area.width, height: area.height))
+    }
+
+    var contentBounds: IntRect? {
+        guard let f = frame else { return bitmap.contentBounds() }
+        guard let b = bitmap.contentBounds() else { return nil }
+        return IntRect(x: b.x + f.x, y: b.y + f.y, width: b.width, height: b.height)
+    }
+}
+
 public struct Layer: Equatable {
     public var name: String
-    private var pixels: Bitmap
+    private var store: PixelStore
     /// Canvas-sized pixels. Editing them rasterises text, shapes and placed images, and discards
     /// any off-canvas remainder.
     public var bitmap: Bitmap {
-        get { pixels }
+        get { store.full }
         // Modified in place: an observer here would copy the whole bitmap on every brush update.
         _modify {
-            yield &pixels
+            store.unpack()
+            yield &store.bitmap
             contentEdited()
         }
         set {
-            pixels = newValue
+            store = PixelStore(full: newValue)
             contentEdited()
         }
     }
+
+    /// True when the pixels are stored cropped to their content.
+    public var isPacked: Bool { store.frame != nil }
+    /// Stores the pixels cropped to their content if that saves memory. Editing unpacks them again.
+    public mutating func pack() { store.pack() }
+    /// Bytes of pixel data this layer holds.
+    public var storedPixelBytes: Int { store.bitmap.data.count }
+    /// Bounds of the non-transparent pixels, without unpacking.
+    public var pixelBounds: IntRect? { store.contentBounds }
+    public var canvasWidth: Int { store.canvasWidth }
+    public var canvasHeight: Int { store.canvasHeight }
+
+    var stored: PixelStore { store }
+    /// The pixels inside `area` of the canvas, without unpacking.
+    public func croppedPixels(to area: IntRect) -> Bitmap { store.cropped(to: area) }
+    /// Replaces the pixel storage without rasterising text, shapes or placed images.
+    mutating func setStore(_ newStore: PixelStore) { store = newStore }
 
     private mutating func contentEdited() {
         if offCanvas != nil { offCanvas = nil }
@@ -256,9 +358,17 @@ public struct Layer: Equatable {
     /// Pixels the move tool pushed past the canvas edge; kept until the layer is edited.
     public internal(set) var offCanvas: OffCanvasContent?
 
+    /// Clipped to the layer below: shows only where that layer has pixels.
+    public var clipped: Bool = false
+
     public init(name: String, bitmap: Bitmap) {
         self.name = name
-        self.pixels = bitmap
+        self.store = PixelStore(full: bitmap)
+    }
+
+    init(name: String, store: PixelStore) {
+        self.name = name
+        self.store = store
     }
 
     public var isAdjustment: Bool { adjustment != nil }

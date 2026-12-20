@@ -73,6 +73,7 @@ public enum PSDFile {
             flat.opacity = layer.opacity
             flat.blendMode = layer.blendMode
             flat.visible = layer.visible
+            flat.clipped = layer.clipped
             return flat
         }
         func emit(parent: Int?, range: Range<Int>) {
@@ -166,7 +167,7 @@ public enum PSDFile {
             let passThrough = section == .groupHeader && layer.blendMode == .normal
             records.ascii(passThrough ? "pass" : (blendKeys.first { $0.0 == layer.blendMode }?.1 ?? "norm"))
             records.u8(Int((clamp01(layer.opacity) * 255).rounded()))
-            records.u8(0)  // clipping
+            records.u8(layer.clipped && section == .layer ? 1 : 0)  // clipping: 1 = clipped to the layer below
             records.u8(layer.visible ? 0 : 2)
             records.u8(0)
 
@@ -268,6 +269,7 @@ public enum PSDFile {
         var blendMode = BlendMode.normal
         var opacity = 1.0
         var visible = true
+        var clipped = false
         var name = ""
         var sectionType = 0
         var maskRect: IntRect?
@@ -360,7 +362,7 @@ public enum PSDFile {
             let key = try r.ascii(4)
             rec.blendMode = blendKeys.first { $0.1 == key }?.0 ?? .normal
             rec.opacity = Double(try r.u8()) / 255
-            try r.skip(1)
+            rec.clipped = (try r.u8()) != 0
             rec.visible = (try r.u8()) & 2 == 0
             try r.skip(1)
             let extraLength = try r.u32()
@@ -474,6 +476,7 @@ public enum PSDFile {
             layer.opacity = rec.opacity
             layer.blendMode = rec.blendMode
             layer.visible = rec.visible
+            layer.clipped = rec.clipped
             layer.mask = mask
             layer.maskEnabled = !rec.maskDisabled
             nextID += 1
