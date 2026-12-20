@@ -20,11 +20,25 @@ final class ClosureTextField: NSTextField {
     @objc private func textCommitted() { onCommit?(stringValue) }
 }
 
+/// A table that reports the Delete key, so a selected layer can be removed from the keyboard.
+final class DeleteKeyTableView: NSTableView {
+    var onDelete: (() -> Void)?
+
+    override func keyDown(with event: NSEvent) {
+        let plain = event.modifierFlags.intersection([.command, .control, .option]).isEmpty
+        if plain, event.keyCode == 51 || event.keyCode == 117, let onDelete = onDelete {
+            onDelete()
+        } else {
+            super.keyDown(with: event)
+        }
+    }
+}
+
 // MARK: Layers
 
 final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
     private let model: EditorModel
-    private let table = NSTableView()
+    let table = DeleteKeyTableView()
     private var blendPopUp: ClosurePopUp!
     private var opacitySlider: ClosureSlider!
     private var opacityLabel = makeLabel("100%")
@@ -81,6 +95,7 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
         table.addTableColumn(column)
         table.headerView = nil
         table.rowHeight = 40
+        table.onDelete = { [weak self] in self?.controller?.requestDeleteLayer(nil) }
         table.dataSource = self
         table.delegate = self
         table.allowsEmptySelection = false
@@ -99,6 +114,11 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             b.toolTip = tip
             return b
         }
+        let deleteButton = button("Delete", "Delete Layer (Delete key)", #selector(EditorWindowController.requestDeleteLayer(_:)))
+        if let bin = NSImage(systemSymbolName: "trash", accessibilityDescription: "Delete Layer") {
+            deleteButton.image = bin
+            deleteButton.imagePosition = .imageOnly
+        }
         let buttons = NSStackView(views: [
             button("+", "New Layer", #selector(EditorWindowController.newLayer(_:))),
             button("Grp", "Group Layer (wraps the selected layer in a group)", #selector(EditorWindowController.groupLayers(_:))),
@@ -106,7 +126,7 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             button("↑", "Move Layer Up", #selector(EditorWindowController.moveLayerUp(_:))),
             button("↓", "Move Layer Down", #selector(EditorWindowController.moveLayerDown(_:))),
             button("Merge", "Merge Down", #selector(EditorWindowController.mergeDown(_:))),
-            button("−", "Delete Layer", #selector(EditorWindowController.deleteLayer(_:))),
+            deleteButton,
         ])
         buttons.spacing = 2
 
@@ -205,8 +225,13 @@ final class LayersPanel: NSView, NSTableViewDataSource, NSTableViewDelegate {
             layerImage = ImageCodec.thumbnail(of: layer.thumbnail(maxSide: 64), maxSide: 64)
         }
         let thumb = thumbnailButton(image: layerImage, highlighted: isActive && !editingMask,
-                                    tip: layer.isGroup ? "Group" : (layer.isAdjustment ? "Adjustment layer" : "Paint on the layer")) { [weak self] in
-            self?.model.selectLayer(index, editMask: false)
+                                    tip: layer.isGroup ? "Group" : (layer.isAdjustment ? "Adjustment layer"
+                                        : "Paint on the layer · Command-click selects its contents")) { [weak self] in
+            if NSApp.currentEvent?.modifierFlags.contains(.command) == true, !layer.isGroup, !layer.isAdjustment {
+                self?.controller?.loadSelection(fromLayer: index)
+            } else {
+                self?.model.selectLayer(index, editMask: false)
+            }
         }
         var views: [NSView] = [eye]
         if layer.clipped {

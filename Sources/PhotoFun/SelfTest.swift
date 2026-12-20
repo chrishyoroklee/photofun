@@ -41,6 +41,8 @@ enum SelfTest {
 
         appDelegate.buildMenus()
         let controller = appDelegate.show(Document(width: 320, height: 240), title: "SelfTest", url: nil)
+        // These checks move the layer they made active; click-to-select has its own checks.
+        controller.model.options.autoSelect = false
         controller.window?.layoutIfNeeded()
         let model = controller.model
         model.history.limit = 1000  // keep the very first state reachable for the final check
@@ -276,6 +278,7 @@ enum SelfTest {
         failures += Int(runLayerFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
         failures += Int(runProFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
         failures += Int(runStudioFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
+        failures += Int(runPickingFeatures(appDelegate: appDelegate, screenshotDirectory: screenshotDirectory))
 
         print(failures == 0 ? "SELFTEST PASSED" : "SELFTEST FAILED (\(failures) failures)")
         return failures == 0 ? 0 : 1
@@ -294,6 +297,8 @@ enum SelfTest {
         }
         let red = RGBA(r: 255, g: 0, b: 0), blue = RGBA(r: 0, g: 0, b: 255)
         let controller = appDelegate.show(Document(width: 640, height: 420), title: "Features", url: nil)
+        // These checks move the layer they made active; click-to-select has its own checks.
+        controller.model.options.autoSelect = false
         let model = controller.model, canvas = controller.canvas
         model.history.limit = 1000
         model.options.shapeAsLayer = false
@@ -578,6 +583,8 @@ enum SelfTest {
         }
         let red = RGBA(r: 255, g: 0, b: 0), grey = RGBA(r: 128, g: 128, b: 128)
         let controller = appDelegate.show(Document(width: 640, height: 420), title: "Pro", url: nil)
+        // These checks move the layer they made active; click-to-select has its own checks.
+        controller.model.options.autoSelect = false
         let model = controller.model, canvas = controller.canvas
         model.history.limit = 1000
         controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 780), display: true)
@@ -1046,6 +1053,8 @@ enum SelfTest {
         Recovery.directoryOverride = dir.appendingPathComponent("recovery")
 
         let controller = appDelegate.show(Document(width: 640, height: 420), title: "Studio", url: nil)
+        // These checks move the layer they made active; click-to-select has its own checks.
+        controller.model.options.autoSelect = false
         let model = controller.model, canvas = controller.canvas
         model.history.limit = 1000
         controller.window?.setFrame(NSRect(x: 40, y: 40, width: 1200, height: 780), display: true)

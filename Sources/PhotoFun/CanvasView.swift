@@ -31,6 +31,8 @@ final class CanvasView: NSView {
     private var moveHole: Bitmap?
     private var moveDidChange = false
     private var handStart: (window: NSPoint, origin: NSPoint)?
+    /// Space is held down: dragging scrolls the canvas whatever the tool.
+    private var spaceHeld = false
     private(set) var pendingCrop: IntRect?
     private var cloneSource: CGPoint?
     private var cloneOffset: (dx: Int, dy: Int)?
@@ -376,6 +378,16 @@ final class CanvasView: NSView {
                 ctx.restoreGState()
                 strokeOverlayPath(ctx, CGPath(rect: r, transform: nil), dashed: false)
             }
+        case .move:
+            // Outline of what the move tool has hold of, so a click that picks a layer shows.
+            if moveOrigin == nil, transform == nil, guideDrag == nil,
+               let box = model.document.contentBounds(at: model.document.activeIndex) {
+                ctx.saveGState()
+                ctx.setLineWidth(1)
+                ctx.setStrokeColor(NSColor.controlAccentColor.cgColor)
+                ctx.stroke(viewRect(box).insetBy(dx: -0.5, dy: -0.5))
+                ctx.restoreGState()
+            }
         default:
             break
         }
@@ -435,9 +447,14 @@ final class CanvasView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         window?.makeFirstResponder(self)
-        if model.tool == .hand, let clip = enclosingScrollView?.contentView {
+        if model.tool == .hand || spaceHeld, let clip = enclosingScrollView?.contentView {
             handStart = (event.locationInWindow, clip.bounds.origin)
             NSCursor.closedHand.set()
+            return
+        }
+        // Double-clicking text with the move tool opens it for editing.
+        if event.clickCount == 2, model.tool == .move, transform == nil,
+           controller?.editText(at: documentPoint(for: event)) == true {
             return
         }
         toolDown(at: documentPoint(for: event), modifiers: event.modifierFlags, pressure: pressure(of: event))
@@ -465,7 +482,7 @@ final class CanvasView: NSView {
     override func mouseUp(with event: NSEvent) {
         if handStart != nil {
             handStart = nil
-            NSCursor.openHand.set()
+            if model.tool == .hand || spaceHeld { NSCursor.openHand.set() } else { window?.invalidateCursorRects(for: self) }
             return
         }
         toolUp(at: documentPoint(for: event), modifiers: event.modifierFlags)
@@ -614,11 +631,14 @@ final class CanvasView: NSView {
             // A guide under the pointer is picked up instead of the layer.
             if model.options.showGuides {
                 let reach = 4 / zoom
-                if let i = doc.guides.firstIndex(where: { abs(CGFloat($0.position) - ($0.vertical ? p.x : p.y)) <= reach }) {
-                    guideDrag = (i, doc.guides[i])
+                let guides = model.document.guides
+                if let i = guides.firstIndex(where: { abs(CGFloat($0.position) - ($0.vertical ? p.x : p.y)) <= reach }) {
+                    guideDrag = (i, guides[i])
                     return
                 }
             }
+            pickLayer(at: p, modifiers: modifiers)
+            let doc = model.document
             if let reason = model.moveBlockedReason {
                 NSSound.beep()
                 controller?.showStatusMessage(reason)
@@ -849,6 +869,7 @@ final class CanvasView: NSView {
                 return
             }
             if moveDidChange { model.commit("Move") }
+            needsDisplay = true
             moveOrigin = nil
             moveFloating = nil
             moveHole = nil
@@ -1156,10 +1177,55 @@ final class CanvasView: NSView {
         needsDisplay = true
     }
 
+    // MARK: Picking layers
+
+    /// With Auto-Select on, a click with the move tool makes the topmost layer under the pointer
+    /// the active one; Command reverses the setting for one click. A click inside a selection
+    /// keeps the current layer, so selected pixels can be dragged.
+    private func pickLayer(at p: CGPoint, modifiers: NSEvent.ModifierFlags) {
+        guard model.options.autoSelect != modifiers.contains(.command) else { return }
+        let doc = model.document
+        let x = Int(floor(p.x)), y = Int(floor(p.y))
+        if let selection = doc.effectiveSelection, selection[x, y] > 0 { return }
+        guard let hit = doc.layerIndex(atX: x, y: y), hit != doc.activeIndex else { return }
+        // Clicking inside a group that is already selected as a whole keeps the group, so it moves together.
+        if doc.activeLayer.isGroup, doc.blockRange(at: doc.activeIndex).contains(hit) { return }
+        model.setActiveLayer(hit)
+        controller?.showStatusMessage("Selected “\(doc.layers[hit].name)”.")
+        needsDisplay = true
+    }
+
     // MARK: Keyboard
+
+    override func keyUp(with event: NSEvent) {
+        if event.keyCode == 49 { endSpaceHand() } else { super.keyUp(with: event) }
+    }
+
+    private func endSpaceHand() {
+        guard spaceHeld else { return }
+        spaceHeld = false
+        if handStart == nil { window?.invalidateCursorRects(for: self) }
+    }
+
+    override func resignFirstResponder() -> Bool {
+        endSpaceHand()
+        return super.resignFirstResponder()
+    }
 
     override func keyDown(with event: NSEvent) {
         let flags = event.modifierFlags.intersection([.command, .control, .option])
+        if flags.isEmpty, event.keyCode == 49 {
+            // Space: a temporary hand tool.
+            if !spaceHeld, transform == nil {
+                spaceHeld = true
+                NSCursor.openHand.set()
+            }
+            return
+        }
+        if flags.isEmpty, event.keyCode == 48 {
+            controller?.togglePanels(nil)
+            return
+        }
         switch event.keyCode {
         case 36, 76:  // return, enter
             if transform != nil { commitFreeTransform(); return }
@@ -1175,7 +1241,15 @@ final class CanvasView: NSView {
                 return
             }
             if flags.isEmpty && deleteSelectedAnchor() { return }
-            if flags.isEmpty { controller?.clearSelection(nil); return }
+            // With a selection, Delete clears the selected pixels; without one it deletes the layer.
+            if flags.isEmpty {
+                if model.document.effectiveSelection != nil {
+                    controller?.clearSelection(nil)
+                } else {
+                    controller?.requestDeleteLayer(nil)
+                }
+                return
+            }
         default:
             break
         }
@@ -1183,18 +1257,36 @@ final class CanvasView: NSView {
             super.keyDown(with: event)
             return
         }
+        let shift = event.modifierFlags.contains(.shift)
         switch chars {
         case "x": model.swapColors()
         case "d": model.resetColors()
         case "[": controller?.adjustBrushSize(by: -1)
         case "]": controller?.adjustBrushSize(by: 1)
+        case "{": controller?.adjustBrushHardness(by: -1)
+        case "}": controller?.adjustBrushHardness(by: 1)
+        case "f": window?.toggleFullScreen(nil)
+        case "0": controller?.setOpacityFromKey(1)
+        case "1", "2", "3", "4", "5", "6", "7", "8", "9":
+            controller?.setOpacityFromKey(Double(Int(chars) ?? 10) / 10)
         default:
-            if let tool = Tool.allCases.first(where: { $0.key == chars }) {
-                controller?.selectTool(tool)
+            if let tool = toolForKey(chars, cycling: shift) {
+                if tool != model.tool { controller?.selectTool(tool) }
             } else {
                 super.keyDown(with: event)
             }
         }
+    }
+
+    /// The tool a shortcut key selects: the one last used from its group, or with Shift
+    /// (when a tool of the group is already active) the next one in the group.
+    func toolForKey(_ key: String, cycling: Bool) -> Tool? {
+        let group = Tool.group(forKey: key)
+        guard !group.isEmpty else { return nil }
+        if let current = group.firstIndex(of: model.tool) {
+            return cycling ? group[(current + 1) % group.count] : model.tool
+        }
+        return model.lastToolForKey[key] ?? group[0]
     }
 
     // MARK: Free transform

@@ -36,34 +36,49 @@ enum Tool: Int, CaseIterable {
         }
     }
 
-    /// Single-key shortcut.
+    /// Single-key shortcut. Tools that share a key are cycled with Shift, as in Photoshop.
     var key: String {
         switch self {
         case .move: return "v"
-        case .marqueeRect: return "m"
-        case .marqueeEllipse: return "o"
+        case .marqueeRect, .marqueeEllipse: return "m"
         case .lasso: return "l"
-        case .wand: return "w"
-        case .quickSelect: return "q"
-        case .pathEdit: return "."
+        case .quickSelect, .wand: return "w"
         case .crop: return "c"
         case .eyedropper: return "i"
-        case .brush: return "b"
-        case .pencil: return "n"
-        case .eraser: return "e"
+        case .heal: return "j"
+        case .brush, .pencil: return "b"
         case .clone: return "s"
-        case .heal: return "a"
-        case .dodge: return "f"
-        case .burn: return "r"
+        case .eraser: return "e"
+        case .gradient, .bucket: return "g"
+        case .dodge, .burn: return "o"
         case .pen: return "p"
-        case .bucket: return "k"
-        case .gradient: return "g"
-        case .shapeRect: return "u"
-        case .shapeEllipse: return "y"
-        case .shapeLine: return "j"
         case .text: return "t"
+        case .pathEdit: return "a"
+        case .shapeRect, .shapeEllipse, .shapeLine: return "u"
         case .hand: return "h"
         case .zoom: return "z"
+        }
+    }
+
+    /// The tools sharing a shortcut key, in cycling order.
+    static func group(forKey key: String) -> [Tool] {
+        let order: [Tool] = [.move, .marqueeRect, .marqueeEllipse, .lasso, .quickSelect, .wand, .crop, .eyedropper,
+                             .heal, .brush, .pencil, .clone, .eraser, .gradient, .bucket, .dodge, .burn,
+                             .pen, .text, .pathEdit, .shapeRect, .shapeEllipse, .shapeLine, .hand, .zoom]
+        return order.filter { $0.key == key }
+    }
+
+    /// Text for the tool's tooltip, e.g. "Brush (B)" or "Pencil (B, Shift-B cycles)".
+    var shortcutHint: String {
+        Tool.group(forKey: key).count > 1 ? "\(title) (\(key.uppercased()), Shift-\(key.uppercased()) cycles)"
+                                          : "\(title) (\(key.uppercased()))"
+    }
+
+    /// Tools whose options include an opacity, which the number keys set.
+    var hasOpacityOption: Bool {
+        switch self {
+        case .brush, .pencil, .eraser, .clone, .bucket, .gradient, .shapeRect, .shapeEllipse, .shapeLine: return true
+        default: return false
         }
     }
 
@@ -124,6 +139,8 @@ struct ToolOptions {
     var exposure: Double = 0.5
     var snap = true
     var showGuides = true
+    /// The move tool selects the layer under the pointer when you click (Command-click does the opposite).
+    var autoSelect = true
     /// With a pen tablet, pressure controls the brush size and/or how strongly it paints.
     var pressureSize = true
     var pressureOpacity = false
@@ -138,7 +155,11 @@ final class EditorModel {
 
     var foreground = RGBA.black { didSet { onColorsChanged?() } }
     var background = RGBA.white { didSet { onColorsChanged?() } }
-    var tool: Tool = .brush
+    var tool: Tool = .brush { didSet { lastToolForKey[tool.key] = tool } }
+    /// The tool last used from each group of tools sharing a shortcut key.
+    private(set) var lastToolForKey = [String: Tool]()
+    /// The selection that was last removed, for Select ▸ Reselect.
+    var lastSelection: Mask?
     var options = ToolOptions()
     var fileURL: URL?
     var title: String

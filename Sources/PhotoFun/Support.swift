@@ -227,6 +227,15 @@ final class ClosureColorWell: NSColorWell {
     }
 
     @objc private func colorChanged() { onChange?(color) }
+
+    // Opens the app's own colour picker (with hex, RGB and HSB fields) rather than the system panel.
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled else { return }
+        if let picked = ColorPickerDialog(initial: RGBA(nsColor: color)).run(title: "Choose a Colour") {
+            color = picked.nsColor
+            onChange?(color)
+        }
+    }
 }
 
 /// Layer effects editor with live preview: drop shadow, stroke and colour overlay.

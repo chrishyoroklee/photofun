@@ -20,7 +20,15 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
 ## Features
 
 - **Layers** — add, duplicate, delete, reorder, rename, hide, lock, opacity, 13 blend modes,
-  merge down, merge visible, flatten.
+  merge down, merge visible (⇧⌘E, hidden layers are kept), stamp visible, flatten. Delete, with no
+  selection, deletes the selected layer after asking; Undo brings it back.
+- **Click to select** — with the move tool (Auto-Select ticked, the default) a click on the canvas
+  selects the topmost layer under the pointer, and a drag selects and moves it in one go. Text
+  responds anywhere in its box; double-click it to edit. Command-click or Command-drag keeps the
+  current layer instead. The selected layer is outlined on the canvas.
+- **Colours** — foreground and background squares under the tools; click one for the colour
+  picker (saturation/brightness square, hue strip, H S B, R G B and a hex field that all stay in
+  step). The small arrows swap the two colours (X); the small squares reset to black and white (D).
 - **Clipping masks** — Layer ▸ Create Clipping Mask (⌥⌘G) clips a layer, or an adjustment layer,
   to the layer below, so it only shows (or only recolours) inside that layer's outline.
 - **Layer groups** — New Group, Group Layer (⌘G), Ungroup (⇧⌘G); groups nest, collapse in the
@@ -30,7 +38,7 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
   they are scaled or rotated. Pen: click for corners, drag for curves, click the first point or
   press Return to finish, Delete removes the last point; Select ▸ From Pen Path makes a selection
   instead. Unticking “Fill” draws an outline of the chosen width instead of a filled shape.
-- **Editing paths** — the Edit Path tool (`.`) works on the active shape layer: drag points and
+- **Editing paths** — the Edit Path tool (A) works on the active shape layer: drag points and
   curve handles (Option bends one side only), click the outline to add a point, Option-click a
   point to switch between corner and curve, Delete removes it. Its options bar sets or removes
   the fill and the outline.
@@ -56,7 +64,7 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
 - **Align and distribute** — Layer ▸ Align lines the layer or group up with the selection or the
   canvas; Layer ▸ Distribute spaces the layers of a group (or the top level) evenly.
 - **Selections** — rectangular and elliptical marquee, lasso, magic wand, and a quick-selection
-  brush (Q) that grows to the object you drag over (Option subtracts); add / subtract /
+  brush (W) that grows to the object you drag over (Option subtracts); add / subtract /
   intersect with Shift and Option; feather, expand, contract, inverse; fill and stroke.
   Select ▸ Refine Edge… (⌥⌘R) smooths, feathers or shifts the edge, and its Edge Detection
   slider re-decides the pixels near the edge from the picture itself.
@@ -84,24 +92,32 @@ app and choose Open the first time (or run `xattr -dr com.apple.quarantine Photo
   brush updates about 2 ms each, full recomposite 0.25 s, curves 0.08 s, gaussian blur 1.1 s.
   Undo history is capped by memory (a quarter of RAM, at least 1 GB), dropping the oldest steps.
 
-### Tool shortcuts
+### Shortcuts
+
+Tool keys follow Photoshop. Tools that share a key are cycled with Shift and the key; the plain
+key returns to the one used last.
 
 | Key | Tool | Key | Tool |
 | --- | --- | --- | --- |
-| V | Move | B | Brush |
-| M | Rectangular marquee | N | Pencil |
-| O | Elliptical marquee | E | Eraser |
-| L | Lasso | S | Clone stamp (Option-click sets the source) |
-| W | Magic wand | K | Paint bucket |
-| C | Crop (Return applies, Esc cancels) | G | Gradient |
-| I | Eyedropper | U / Y / J | Rectangle / ellipse / line |
-| T | Text | H / Z | Hand / zoom |
-| A | Healing brush (Option-click sets a source) | F / R | Dodge / burn |
-| P | Pen | . | Edit Path |
-| Q | Quick selection | | |
+| V | Move | B | Brush, pencil |
+| M | Rectangular, elliptical marquee | S | Clone stamp (Option-click sets the source) |
+| L | Lasso | E | Eraser |
+| W | Quick selection, magic wand | G | Gradient, paint bucket |
+| C | Crop (Return applies, Esc cancels) | O | Dodge, burn |
+| I | Eyedropper | P | Pen |
+| J | Healing brush (Option-click sets a source) | A | Edit Path |
+| T | Text | U | Rectangle, ellipse, line |
+| H | Hand | Z | Zoom |
 
-`X` swaps foreground and background, `D` resets them, `[` and `]` change the brush size.
-Pinch, or Command-scroll, zooms.
+- `X` swaps foreground and background, `D` resets them.
+- `[` and `]` change the brush size; Shift with them changes the hardness.
+- Number keys set the tool's opacity (5 is 50%, 0 is 100%), or the layer's opacity when the tool has none.
+- Hold Space to drag the canvas with any tool. Pinch, or Command-scroll, zooms.
+- Tab hides and shows the panels; `F` or ⌃⌘F toggles full screen.
+- ⌘M curves, ⌘L levels, ⌘U hue/saturation, ⌘I invert; Minimize is ⌃⌘M.
+- ⇧⌘E merge visible, ⌥⇧⌘E stamp visible, ⌥⇧⌘W export.
+- ⌥] and ⌥[ select the layer above or below; ⌘] and ⌘[ move the layer.
+- ⇧⌘D reselects; Command-click a layer thumbnail to select its contents.
 
 ## Layout
 

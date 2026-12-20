@@ -221,7 +221,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Close", #selector(NSWindow.performClose(_:)), "w"),
             item("Save", #selector(C.saveDocument(_:)), "s"),
             item("Save As…", #selector(C.saveDocumentAs(_:)), "s", [.command, .shift]),
-            item("Export…", #selector(C.exportDocument(_:)), "e", [.command, .shift]),
+            item("Export…", #selector(C.exportDocument(_:)), "w", [.command, .option, .shift]),
         ]))
 
         main.addItem(menu("Edit", [
@@ -246,6 +246,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let adjustments = Operations.adjustments.enumerated().map {
             item($0.element.menuTitle, #selector(C.runAdjustment(_:)), tag: $0.offset)
         }
+        if let curves = adjustments.first(where: { $0.title.hasPrefix("Curves") }) { curves.keyEquivalent = "m" }
+        if let balance = adjustments.first(where: { $0.title.hasPrefix("Color Balance") || $0.title.hasPrefix("Colour Balance") }) {
+            balance.keyEquivalent = "b"
+        }
         if let levels = adjustments.first(where: { $0.title.hasPrefix("Levels") }) { levels.keyEquivalent = "l" }
         if let hue = adjustments.first(where: { $0.title.hasPrefix("Hue") }) { hue.keyEquivalent = "u" }
         if let invert = adjustments.first(where: { $0.title == "Invert" }) { invert.keyEquivalent = "i" }
@@ -266,7 +270,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         main.addItem(menu("Layer", [
             item("New Layer", #selector(C.newLayer(_:)), "n", [.command, .shift]),
             item("Duplicate Layer", #selector(C.duplicateLayer(_:)), "j"),
-            item("Delete Layer", #selector(C.deleteLayer(_:))),
+            item("Delete Layer…", #selector(C.requestDeleteLayer(_:))),
             sep(),
             item("New Group", #selector(C.newGroup(_:))),
             item("Group Layer", #selector(C.groupLayers(_:)), "g"),
@@ -292,6 +296,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             sep(),
             item("Move Layer Up", #selector(C.moveLayerUp(_:)), "]"),
             item("Move Layer Down", #selector(C.moveLayerDown(_:)), "["),
+            item("Select Layer Above", #selector(C.selectLayerAbove(_:)), "]", [.option]),
+            item("Select Layer Below", #selector(C.selectLayerBelow(_:)), "[", [.option]),
             menu("Align", C.alignEdges.enumerated().map { item($0.element.title, #selector(C.alignLayer(_:)), tag: $0.offset) }),
             menu("Distribute", [
                 item("Horizontally", #selector(C.distributeLayers(_:)), tag: 0),
@@ -302,13 +308,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Flip Layer Vertical", #selector(C.flipLayerVertical(_:))),
             sep(),
             item("Merge Down", #selector(C.mergeDown(_:)), "e"),
-            item("Merge Visible to New Layer", #selector(C.mergeVisible(_:)), "e", [.command, .option, .shift]),
+            item("Merge Visible", #selector(C.mergeVisibleLayers(_:)), "e", [.command, .shift]),
+            item("Stamp Visible to New Layer", #selector(C.mergeVisible(_:)), "e", [.command, .option, .shift]),
             item("Flatten Image", #selector(C.flattenImage(_:))),
         ]))
 
         main.addItem(menu("Select", [
             item("All", #selector(NSResponder.selectAll(_:)), "a"),
             item("Deselect", #selector(C.deselect(_:)), "d"),
+            item("Reselect", #selector(C.reselect(_:)), "d", [.command, .shift]),
             item("Inverse", #selector(C.invertSelection(_:)), "i", [.command, .shift]),
             sep(),
             item("Feather…", #selector(C.featherSelection(_:))),
@@ -334,10 +342,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             item("Snap", #selector(C.toggleSnap(_:)), ";", [.command, .shift]),
             item("New Guide…", #selector(C.newGuide(_:))),
             item("Clear Guides", #selector(C.clearGuides(_:))),
+            sep(),
+            item("Hide Panels", #selector(C.togglePanels(_:))),
+            item("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), "f", [.command, .control]),
         ]))
 
         let windowMenuItem = menu("Window", [
-            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m"),
+            item("Minimize", #selector(NSWindow.performMiniaturize(_:)), "m", [.command, .control]),
             item("Zoom", #selector(NSWindow.performZoom(_:))),
             sep(),
             item("Bring All to Front", #selector(NSApplication.arrangeInFront(_:))),

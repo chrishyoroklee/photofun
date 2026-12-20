@@ -22,8 +22,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     private var toolButtons = [Tool: NSButton]()
     private let statusLabel = makeLabel("")
     private let infoLabel = makeLabel("")
-    private let foregroundWell = NSColorWell()
-    private let backgroundWell = NSColorWell()
+    let colorSwatches = ColorSwatchesView()
+    private var sidePanel: NSView!
+    private var sideWidth: NSLayoutConstraint!
+    private(set) var panelsHidden = false
     let layersPanel: LayersPanel
     private let historyPanel: HistoryPanel
     private var statusMessage: String?
@@ -87,7 +89,7 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             button.setButtonType(.pushOnPushOff)
             button.bezelStyle = .regularSquare
             button.tag = tool.rawValue
-            button.toolTip = "\(tool.title) (\(tool.key.uppercased()))"
+            button.toolTip = tool.shortcutHint
             if let image = NSImage(systemSymbolName: tool.symbolName, accessibilityDescription: tool.title) {
                 button.image = image
                 button.imagePosition = .imageOnly
@@ -133,25 +135,18 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         horizontalRuler = RulerView(vertical: false, canvas: canvas, controller: self)
         verticalRuler = RulerView(vertical: true, canvas: canvas, controller: self)
 
-        // Side panel: colours, layers, history.
-        for (well, selector) in [(foregroundWell, #selector(foregroundWellChanged(_:))),
-                                 (backgroundWell, #selector(backgroundWellChanged(_:)))] {
-            well.target = self
-            well.action = selector
-            well.widthAnchor.constraint(equalToConstant: 44).isActive = true
-            well.heightAnchor.constraint(equalToConstant: 28).isActive = true
-        }
-        foregroundWell.toolTip = "Foreground colour"
-        backgroundWell.toolTip = "Background colour"
-        let swap = ClosureButton(title: "Swap") { [weak self] in self?.model.swapColors() }
-        swap.toolTip = "Swap foreground and background (X)"
-        let reset = ClosureButton(title: "Reset") { [weak self] in self?.model.resetColors() }
-        reset.toolTip = "Black and white (D)"
-        let colorRow = NSStackView(views: [foregroundWell, backgroundWell, swap, reset])
-        colorRow.spacing = 6
-        let colorHeader = makeLabel("COLOR", size: 10, color: .secondaryLabelColor)
+        // Foreground and background colours sit under the tools.
+        colorSwatches.onPick = { [weak self] background in self?.pickColor(background: background) }
+        colorSwatches.onSwap = { [weak self] in self?.model.swapColors() }
+        colorSwatches.onReset = { [weak self] in self?.model.resetColors() }
+        colorSwatches.widthAnchor.constraint(equalToConstant: ColorSwatchesView.side).isActive = true
+        colorSwatches.heightAnchor.constraint(equalToConstant: ColorSwatchesView.side).isActive = true
+        palette.setCustomSpacing(10, after: palette.arrangedSubviews.last ?? palette)
+        palette.addArrangedSubview(colorSwatches)
 
-        let side = NSStackView(views: [colorHeader, colorRow, layersPanel, historyPanel])
+        // Side panel: layers, history.
+        let side = NSStackView(views: [layersPanel, historyPanel])
+        sidePanel = side
         side.orientation = .vertical
         side.alignment = .leading
         side.distribution = .fill
@@ -188,7 +183,6 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             side.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
             side.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             side.bottomAnchor.constraint(equalTo: status.topAnchor),
-            side.widthAnchor.constraint(equalToConstant: 260),
 
             horizontalRuler.topAnchor.constraint(equalTo: optionsBar.bottomAnchor),
             horizontalRuler.leadingAnchor.constraint(equalTo: palette.trailingAnchor),
@@ -202,10 +196,12 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             scrollView.trailingAnchor.constraint(equalTo: side.leadingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: status.topAnchor),
 
-            layersPanel.widthAnchor.constraint(equalTo: side.widthAnchor, constant: -20),
-            historyPanel.widthAnchor.constraint(equalTo: side.widthAnchor, constant: -20),
+            layersPanel.widthAnchor.constraint(equalToConstant: 240),
+            historyPanel.widthAnchor.constraint(equalToConstant: 240),
             historyPanel.heightAnchor.constraint(equalToConstant: 190),
         ])
+        sideWidth = side.widthAnchor.constraint(equalToConstant: 260)
+        sideWidth.isActive = true
         rulerConstraints = [
             horizontalRuler.heightAnchor.constraint(equalToConstant: RulerView.horizontalThickness),
             verticalRuler.widthAnchor.constraint(equalToConstant: RulerView.verticalThickness),
@@ -334,8 +330,10 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             addSliderOption("Size", min: 6, max: 400, value: model.options.fontSize, suffix: " pt") { model.options.fontSize = $0 }
             addOption(makeLabel("Click on the canvas to add text", color: .secondaryLabelColor))
         case .move:
+            addCheckboxOption("Auto-Select", checked: model.options.autoSelect) { model.options.autoSelect = $0 }
             addCheckboxOption("Snap", checked: model.options.snap) { model.options.snap = $0 }
-            addOption(makeLabel("Drag to move the layer, group, selected pixels, or a guide", color: .secondaryLabelColor))
+            addOption(makeLabel("Click picks the layer under the pointer · drag moves it · double-click text to edit · Command-drag moves the current layer",
+                                color: .secondaryLabelColor))
         case .crop:
             addOption(makeLabel("Drag a rectangle, then press Return", color: .secondaryLabelColor))
         case .eyedropper:
@@ -355,11 +353,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         layersPanel.reload()
         historyPanel.reload()
         updateStatus(cursor: nil)
+        // The move tool outlines the active layer, which may just have changed.
+        if model.tool == .move { canvas.needsDisplay = true }
     }
 
     private func colorsChanged() {
-        foregroundWell.color = model.foreground.nsColor
-        backgroundWell.color = model.background.nsColor
+        colorSwatches.foreground = model.foreground
+        colorSwatches.background = model.background
     }
 
     func showStatusMessage(_ message: String) {
@@ -400,16 +400,38 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         window?.makeFirstResponder(canvas)
     }
 
-    @objc private func foregroundWellChanged(_ sender: NSColorWell) {
-        var c = RGBA(nsColor: sender.color)
-        c.a = 255
-        if c != model.foreground { model.foreground = c }
+    /// Opens the colour picker for the foreground or background colour.
+    func pickColor(background: Bool) {
+        let dialog = ColorPickerDialog(initial: background ? model.background : model.foreground)
+        guard let picked = dialog.run(title: background ? "Background Colour" : "Foreground Colour") else { return }
+        if background { model.background = picked } else { model.foreground = picked }
+        window?.makeFirstResponder(canvas)
     }
 
-    @objc private func backgroundWellChanged(_ sender: NSColorWell) {
-        var c = RGBA(nsColor: sender.color)
-        c.a = 255
-        if c != model.background { model.background = c }
+    /// Tab: hides or shows the layers and history panels.
+    @objc func togglePanels(_ sender: Any?) {
+        panelsHidden.toggle()
+        sidePanel.isHidden = panelsHidden
+        sideWidth.constant = panelsHidden ? 0 : 260
+        window?.layoutIfNeeded()
+        refreshRulers()
+    }
+
+    /// Number keys: the tool's opacity when it has one, otherwise the layer's.
+    func setOpacityFromKey(_ fraction: Double) {
+        if model.tool.hasOpacityOption {
+            model.options.opacity = fraction
+            rebuildOptionsBar()
+        } else {
+            let doc = model.document
+            guard doc.activeLayer.opacity != fraction else { return }
+            model.perform("Layer Opacity") { $0.layers[$0.activeIndex].opacity = fraction }
+        }
+    }
+
+    func adjustBrushHardness(by direction: Int) {
+        model.options.hardness = max(0, min(1, model.options.hardness + Double(direction) * 0.25))
+        rebuildOptionsBar()
     }
 
     // MARK: Zoom
@@ -555,8 +577,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
              #selector(expandSelection(_:)), #selector(contractSelection(_:)), #selector(cropToSelection(_:)),
              #selector(strokeSelection(_:)):
             return doc.effectiveSelection != nil
-        case #selector(deleteLayer(_:)):
-            return doc.layers.count > doc.blockRange(at: doc.activeIndex).count
+        case #selector(deleteLayer(_:)), #selector(requestDeleteLayer(_:)):
+            return canDeleteActiveLayer
+        case #selector(reselect(_:)):
+            return model.lastSelection != nil && doc.selection == nil
+        case #selector(togglePanels(_:)):
+            item.title = panelsHidden ? "Show Panels" : "Hide Panels"
+            return true
         case #selector(mergeDown(_:)):
             item.title = doc.activeLayer.isGroup ? "Merge Group" : "Merge Down"
             return canMergeDown
@@ -763,8 +790,34 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
     }
 
     @objc func deselect(_ sender: Any?) {
-        guard model.document.selection != nil else { return }
+        guard let current = model.document.selection else { return }
+        model.lastSelection = current
         model.performOverlay("Deselect") { $0.selection = nil }
+    }
+
+    /// Brings back the selection that was last removed with Deselect.
+    @objc func reselect(_ sender: Any?) {
+        let doc = model.document
+        guard let last = model.lastSelection, last.width == doc.width, last.height == doc.height else { NSSound.beep(); return }
+        model.performOverlay("Reselect") { $0.selection = last }
+    }
+
+    /// Selects everything that is not transparent on a layer (Command-click its thumbnail).
+    func loadSelection(fromLayer index: Int) {
+        let doc = model.document
+        guard doc.layers.indices.contains(index), !doc.layers[index].isGroup, !doc.layers[index].isAdjustment else { NSSound.beep(); return }
+        let mask = Mask(alphaOf: doc.layers[index].bitmap)
+        model.performOverlay("Load Selection") { $0.selection = mask.isEmpty ? nil : mask }
+    }
+
+    @objc func selectLayerAbove(_ sender: Any?) {
+        let doc = model.document
+        if doc.activeIndex + 1 < doc.layers.count { model.setActiveLayer(doc.activeIndex + 1) }
+    }
+
+    @objc func selectLayerBelow(_ sender: Any?) {
+        let doc = model.document
+        if doc.activeIndex > 0 { model.setActiveLayer(doc.activeIndex - 1) }
     }
 
     @objc func invertSelection(_ sender: Any?) {
@@ -901,9 +954,40 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         model.perform("Duplicate Layer") { $0.duplicateLayer(at: $0.activeIndex) }
     }
 
+    /// Stands in for the confirmation dialog when set (used by the self-test).
+    var confirmDeleteOverride: ((Layer) -> Bool)?
+
+    var canDeleteActiveLayer: Bool {
+        let doc = model.document
+        return doc.layers.count > doc.blockRange(at: doc.activeIndex).count
+    }
+
+    /// What the Delete key, the layers panel's bin button and the menu do: asks first, then deletes.
+    @objc func requestDeleteLayer(_ sender: Any?) {
+        let doc = model.document
+        guard canDeleteActiveLayer else {
+            NSSound.beep()
+            showStatusMessage("The only layer cannot be deleted.")
+            return
+        }
+        let layer = doc.activeLayer
+        if let answer = confirmDeleteOverride {
+            if answer(layer) { deleteLayer(sender) }
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = layer.isGroup ? "Delete the group “\(layer.name)” and everything in it?" : "Delete the layer “\(layer.name)”?"
+        alert.informativeText = "You can bring it back with Undo."
+        alert.addButton(withTitle: "Delete")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        deleteLayer(sender)
+    }
+
+    /// Deletes the selected layer straight away.
     @objc func deleteLayer(_ sender: Any?) {
         let doc = model.document
-        guard doc.layers.count > doc.blockRange(at: doc.activeIndex).count else { NSSound.beep(); return }
+        guard canDeleteActiveLayer else { NSSound.beep(); return }
         model.perform(doc.activeLayer.isGroup ? "Delete Group" : "Delete Layer") { $0.deleteLayer(at: $0.activeIndex) }
     }
 
@@ -916,7 +1000,13 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
         }
     }
 
-    @objc func mergeVisible(_ sender: Any?) { model.perform("Merge Visible") { $0.mergeVisibleToNewLayer() } }
+    @objc func mergeVisible(_ sender: Any?) { model.perform("Stamp Visible") { $0.mergeVisibleToNewLayer() } }
+
+    @objc func mergeVisibleLayers(_ sender: Any?) {
+        var copy = model.document
+        guard copy.mergeVisible() else { NSSound.beep(); return }
+        model.perform("Merge Visible") { $0 = copy }
+    }
     @objc func flattenImage(_ sender: Any?) { model.perform("Flatten Image") { $0.flatten() } }
 
     /// Steps the layer (or group) up the stack; at a group's edge it moves into or out of the group.
@@ -1116,6 +1206,16 @@ final class EditorWindowController: NSWindowController, NSWindowDelegate, NSMenu
             return
         }
         promptForText(existing: nil, layerIndex: nil, at: point)
+    }
+
+    /// Opens the text under a point for editing; false if there is none there.
+    func editText(at point: CGPoint) -> Bool {
+        let doc = model.document
+        guard let index = doc.layerIndex(atX: Int(floor(point.x)), y: Int(floor(point.y))),
+              let text = doc.layers[index].text, !doc.layers[index].locked else { return false }
+        model.setActiveLayer(index)
+        promptForText(existing: text, layerIndex: index, at: point)
+        return true
     }
 
     @objc func editText(_ sender: Any?) {
