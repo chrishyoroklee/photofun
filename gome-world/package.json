@@ -1,0 +1,13 @@
+{
+  "name": "gome-world",
+  "version": "1.0.0",
+  "description": "Gome World \u2014 animated bear shorts, drawn and rendered in code",
+  "scripts": {
+    "render": "node render.js",
+    "sheet": "node render.js sheet"
+  },
+  "dependencies": {
+    "@fontsource/fredoka": "^5.3.1"
+  },
+  "private": true
+}

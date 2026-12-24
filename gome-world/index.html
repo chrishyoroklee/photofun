@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Gome World — preview</title>
+<style>
+  @font-face { font-family: Fredoka; font-weight: 500; src: url(node_modules/@fontsource/fredoka/files/fredoka-latin-500-normal.woff2) format('woff2'); }
+  @font-face { font-family: Fredoka; font-weight: 600; src: url(node_modules/@fontsource/fredoka/files/fredoka-latin-600-normal.woff2) format('woff2'); }
+  @font-face { font-family: Fredoka; font-weight: 700; src: url(node_modules/@fontsource/fredoka/files/fredoka-latin-700-normal.woff2) format('woff2'); }
+  html, body { margin: 0; background: #222; }
+  svg { display: block; }
+  body:not(.render) svg { height: 100vh; width: auto; margin: 0 auto; }
+  #bar { position: fixed; left: 8px; top: 8px; font: 14px sans-serif; }
+  #bar a { color: #fff; margin-right: 10px; }
+  body.render #bar { display: none; }
+</style>
+</head>
+<body>
+<div id="bar"><a href="?scene=hello">hello</a><a href="?scene=honey">honey</a><a href="?scene=sleepy">sleepy</a><a href="?scene=sheet">sheet</a></div>
+<svg id="stage" xmlns="http://www.w3.org/2000/svg"></svg>
+<script src="src/gome.js"></script>
+<script src="src/scenes.js"></script>
+<script>
+  // ?scene=<name> plays a scene in a loop; ?render=1 lets render.js drive it frame by frame via setT().
+  const q = new URLSearchParams(location.search);
+  const scene = SCENES[q.get('scene') || 'hello'];
+  const stage = document.getElementById('stage');
+  stage.setAttribute('viewBox', `0 0 ${scene.w} ${scene.h}`);
+  window.sceneInfo = { dur: scene.dur, w: scene.w, h: scene.h };
+  window.setT = (t) => { stage.innerHTML = scene.draw(t); };
+  if (q.get('render')) {
+    document.body.classList.add('render');
+    stage.setAttribute('width', scene.w); stage.setAttribute('height', scene.h);
+    setT(0);
+  } else {
+    const t0 = performance.now();
+    (function tick() { setT(scene.dur ? ((performance.now() - t0) / 1000) % scene.dur : 0); requestAnimationFrame(tick); })();
+  }
+</script>
+</body>
+</html>
